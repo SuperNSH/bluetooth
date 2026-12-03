@@ -1,30 +1,4 @@
-// Dynamic z-workflow for /Users/hmziq/fo/nsh-bluetooth — fresh script for this one task.
-//
-// Brief (verbatim constraints): build BOTH a Rust crate and a TypeScript package laid out like
-// SuperNSH/biometrics (.refs/biometrics), same API names and same behavior in both, a test in both
-// for every behavior; GLM-5.3 Max on EVERY area and every auditor; audit rounds per area: loop
-// until zero issues, capped at 3, report honestly if an area never converges; no commits, no
-// pushes, no git machinery; gates: cargo fmt --all -- --check, cargo clippy --all-targets --
-// -D warnings, cargo test --all-targets, plus the TypeScript typecheck and tests; ci.yml updated
-// to run both (per AGENTS.md CI compiles and tests — the workflow itself runs NO emulators and
-// NO simulators and touches no other repo).
-//
-// Nine areas. The brief demands one area per platform bridge, so nine is the minimum faithful
-// split (docs, rust-core, five bridges, ts-package, rust-tests+ci); each owns a disjoint file set.
-// Per-area chain inside its own callback: implement -> audit loop (gates + read-only auditor +
-// fix ask) -> done. The only global joins: the final whole-tree gates and the report. Bridge and
-// rust-test areas wait on a real dependency (the core API compile unit), never on a phase.
-//
-// STEP-0 (done by the launcher before this run): .refs/ clones (5/5 OK, .gitignore updated),
-// docs/decisions.md written, workspace restructured to crates/nsh-bluetooth + packages/..., empty
-// platform stub files created, all named gates green on the scaffold, cross-target clippy verified
-// for wasm32-unknown-unknown / x86_64-pc-windows-gnu / aarch64-linux-android. The Linux target
-// cannot be checked on this Mac (bluer -> libdbus-sys needs dbus C headers); its bridge is
-// verified by CI's ubuntu job — the linux area's gates are host-only and say so.
-
 const MODELS = {
-  // The user explicitly asked for GLM-5.3 Max on every area and every audit. No vision phases
-  // exist in this run, so there is deliberately no flash pin at all.
   pro: model("account:zai-individual-coding-plan/GLM-5.3$high"),
 };
 
@@ -39,12 +13,10 @@ async function specialist(name: string, fallback: string): Promise<{ persona: st
     try {
       const raw = await files.read(p);
       return { persona: adapter + raw.replace(/^---\n[\s\S]*?\n---\n/, "").trim(), source: p };
-    } catch { /* try next source */ }
+    } catch { }
   }
   return { persona: fallback, source: "fallback" };
 }
-
-// ---------------------------------------------------------------- shared text --------------
 
 const RULES = `
 Repo rules (AGENTS.md, binding): comments are 1-2 lines and state a non-obvious constraint; docs
@@ -270,8 +242,6 @@ Scoped Cargo.toml exception: if a compile proves you need one more feature in yo
 entry's features list — never versions, never another platform's section, never [dependencies].
 `;
 
-// ---------------------------------------------------------------- gates --------------------
-
 interface GateSpec { name: string; cmd: string; args: string[]; timeoutMs?: number; }
 interface GateOut { name: string; ok: boolean; output: string; }
 
@@ -293,8 +263,6 @@ async function gate(spec: GateSpec): Promise<GateOut> {
 
 const sleep = (ms: number) => new Promise<void>((res) => setTimeout(res, ms));
 
-// A failed gate gets two quiet retries 30s apart: the crate is one compile unit and a sibling
-// area may be mid-edit. Three consecutive failures are the area's real problem.
 async function gateRetry(spec: GateSpec): Promise<GateOut> {
   let last = await gate(spec);
   for (let i = 0; i < 2 && !last.ok; i++) {
@@ -303,8 +271,6 @@ async function gateRetry(spec: GateSpec): Promise<GateOut> {
   }
   return last;
 }
-
-// ---------------------------------------------------------------- ask plumbing -------------
 
 interface AreaAskResult {
   done: boolean; summary: string; blockers?: string[];
@@ -321,7 +287,7 @@ function asResult(raw: any): AreaAskResult {
     try {
       const parsed = JSON.parse(m[0]);
       if (parsed && typeof parsed === "object") return parsed as AreaAskResult;
-    } catch { /* fall through */ }
+    } catch { }
   }
   return { done: true, summary: text.slice(0, 800) };
 }
@@ -342,8 +308,6 @@ async function askVerified(agentObj: any, prompt: string, persona: string, label
   return res;
 }
 
-// ---------------------------------------------------------------- area definitions ---------
-
 const PLAIN_IMPL =
   `You are a careful engineer implementing one area of a parallel workflow in an existing ` +
   `checkout. Read the whole ask before editing; follow the repo's conventions; do exactly what ` +
@@ -358,13 +322,13 @@ interface AreaResult {
 
 interface AreaDef {
   name: string;
-  specialist: string;          // kit specialist file name, or "" for plain persona
-  auditor: string;             // auditor persona source ("" -> plain read-only reviewer)
-  auditorsAreFfi: boolean;     // use the ffi auditor's read-only contract verbatim
+  specialist: string;
+  auditor: string;
+  auditorsAreFfi: boolean;
   implAsk: () => string;
   auditFocus: string;
   gates: GateSpec[];
-  waitsCore?: boolean;         // real dependency: the core compile unit must exist first
+  waitsCore?: boolean;
   resolvesCore?: boolean;
   result?: AreaResult;
 }
@@ -820,8 +784,6 @@ ${RULES}`,
   },
 ];
 
-// ---------------------------------------------------------------- per-area chains ----------
-
 let resolveCoreApi!: () => void;
 const coreApiReady = new Promise<void>((res) => { resolveCoreApi = res; });
 
@@ -866,7 +828,6 @@ async function runArea(def: AreaDef): Promise<AreaResult> {
   report({ name: def.name, phase: "implementing", summary: "started" }, "areas");
   try {
     if (def.waitsCore) {
-      // Real dependency, not a barrier: the bridge/test areas compile against the core's files.
       await Promise.race([coreApiReady, sleep(1500000)]);
     }
     const implSpec = def.specialist
@@ -914,7 +875,6 @@ async function runArea(def: AreaDef): Promise<AreaResult> {
         name: def.name, phase: "fixing",
         summary: `round ${rounds}: ${failed.length} gate failure(s), ${findings.length} finding(s)`,
       }, "areas");
-      // A fix after the third round's check would never be verified — stop honestly instead.
       if (rounds >= 3) break;
       const fixRes = await askVerified(impl, fixAsk(def, failed, findings), implSpec.persona, def.name);
       lastSummary = fixRes.summary || lastSummary;
@@ -935,8 +895,6 @@ async function runArea(def: AreaDef): Promise<AreaResult> {
     return { name: def.name, status: "failed", summary, rounds: 0, converged: false };
   }
 }
-
-// ---------------------------------------------------------------- the run ------------------
 
 artifact.board("areas", {
   key: "name",

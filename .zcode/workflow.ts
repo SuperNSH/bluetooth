@@ -1,7 +1,3 @@
-// Plan for Bluetooth LE in this repo. Phases run in order for each area:
-// implement, audit, unit tests, device test, vision, smoke.
-// Gates on every area: cargo fmt --check, cargo clippy -D warnings, cargo test.
-
 export type Phase = "implement" | "audit" | "unit-tests" | "device-test" | "vision" | "smoke";
 
 export interface Area {
