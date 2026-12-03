@@ -1,6 +1,3 @@
-//! Scan lifecycle, filtering and start failures, driven through the public `Central` API over
-//! the fake.
-
 use std::{future::Future, time::Duration};
 
 use nsh_bluetooth::{
@@ -8,9 +5,7 @@ use nsh_bluetooth::{
     ScanFilter, ScanResult, Uuid,
 };
 
-/// A hang is the bug: every guarded call must resolve within this bound.
 const RESOLVE_BOUND: Duration = Duration::from_secs(5);
-/// How long to wait for a result that must not arrive.
 const QUIET_BOUND: Duration = Duration::from_millis(150);
 
 async fn resolves<T>(future: impl Future<Output = T>) -> T {
@@ -41,7 +36,6 @@ async fn second_scan_fails_in_progress() {
         .unwrap_err();
     assert_eq!(error.code(), "ERR_BLUETOOTH_IN_PROGRESS");
 
-    // The refusal leaves the first scan running and delivering.
     fake.add_scanned_device(scan_result("watch", "180D"));
     let result = resolves(first.recv()).await.unwrap();
     assert_eq!(result.id, DeviceId::new("watch"));
@@ -59,7 +53,6 @@ async fn scan_filter_matches_service_and_device() {
     };
     let mut stream = resolves(central.scan(filter)).await.unwrap();
 
-    // Neither the device alone nor the service alone is enough.
     fake.add_scanned_device(scan_result("watch", "181A"));
     fake.add_scanned_device(scan_result("phone", "180D"));
     fake.add_scanned_device(scan_result("watch", "180D"));
@@ -70,7 +63,6 @@ async fn scan_filter_matches_service_and_device() {
         vec![Uuid::parse("180D").unwrap()]
     );
 
-    // The non-matches stay undelivered.
     let quiet = tokio::time::timeout(QUIET_BOUND, stream.recv()).await;
     assert!(quiet.is_err(), "only the matching result is delivered");
     resolves(stream.stop()).await;
@@ -91,7 +83,6 @@ async fn scan_start_failed_carries_status() {
     assert_eq!(error.code(), "ERR_BLUETOOTH_SCAN_START_FAILED");
     assert_eq!(error.status(), Some(5));
 
-    // The failed start freed the gate: the next scan runs.
     let mut stream = resolves(central.scan(ScanFilter::default())).await.unwrap();
     fake.add_scanned_device(scan_result("watch", "180D"));
     assert_eq!(

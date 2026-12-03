@@ -17,32 +17,24 @@ import type {
 } from "./types.js";
 import { cloneCharacteristic, cloneService, cloneServices, parseUuid } from "./types.js";
 
-// Stands in for "no timeout armed" in the connect race; it never settles.
 const NEVER_SETTLES: Promise<never> = new Promise<never>(() => {});
 
-/** A scan in flight: iterate the results, or `stop()` to end it. */
 export type ScanStream = AsyncIterable<ScanResult> & { stop(): Promise<void> };
 
 export interface ConnectOptions {
-  /** Milliseconds the whole connect (all attempts together) may take; 0 is a passed deadline. */
   timeout?: number;
-  /** Total tries, including the first. Android status 133 is retried up to this. */
   maxAttempts?: number;
 }
 
-/** One scan per `Central`. `active` names the generation that owns the gate, so an old stream's
- * end cannot release a newer scan. */
 interface ScanGate {
   next: number;
   active: number | null;
 }
 
-/** The discovery cache every handle for one device id shares, set once, like Rust's OnceLock. */
 interface DeviceState {
   services: Service[] | undefined;
 }
 
-/** The cancel signals of the connects waiting on one device, keyed by registration. */
 interface CancelSlot {
   cancel: () => void;
 }
@@ -54,7 +46,6 @@ interface CentralShared {
   connects: Map<string, Set<CancelSlot>>;
 }
 
-/** The central role: adapter state, scanning, and device handles. */
 export class Central {
   private readonly shared: CentralShared;
 
@@ -67,7 +58,6 @@ export class Central {
     };
   }
 
-  // False only for a reported or thrown Unsupported; any other failure still means a stack exists.
   async isSupported(): Promise<boolean> {
     try {
       return (await this.shared.backend.adapterState()) !== "unsupported";
@@ -84,13 +74,10 @@ export class Central {
     return this.shared.backend.stateChanges();
   }
 
-  /** Connection events for the devices this central uses, from the next one on. */
   connectionEvents(): AsyncIterable<ConnectionEvent> {
     return this.shared.backend.connectionEvents();
   }
 
-  /** One scan per `Central` at a time; a second one rejects with `ERR_BLUETOOTH_IN_PROGRESS`.
-   * The gate is claimed synchronously, so concurrent calls cannot both start. */
   async scan(filter: ScanFilter = {}): Promise<ScanStream> {
     const gate = this.shared.scan;
     if (gate.active !== null) throw bluetoothError("ERR_BLUETOOTH_IN_PROGRESS");
@@ -107,16 +94,13 @@ export class Central {
     return this.relay(results, generation);
   }
 
-  /** Ends the running scan, whichever generation owns the gate. Resolves when none was running. */
   async stopScan(): Promise<void> {
     const active = this.shared.scan.active;
     if (active === null) return;
-    // The stop completes before the gate is released; a failed stop still frees the gate.
     await this.shared.backend.stopScan().catch(() => {});
     this.endScan(active);
   }
 
-  // Releases the gate when `generation` still owns it; an old stream cannot end a newer scan.
   private endScan(generation: number): void {
     if (this.shared.scan.active === generation) this.shared.scan.active = null;
   }
@@ -125,8 +109,6 @@ export class Central {
     const shared = this.shared;
     const iterator = results[Symbol.asyncIterator]();
     let done = false;
-    // The backend stop is paid in line, before the gate is reusable (Rust's stop, not Drop);
-    // a stale stream that lost the gate to Central.stopScan stops nothing.
     const end = async (): Promise<void> => {
       done = true;
       if (shared.scan.active !== generation) return;
@@ -144,14 +126,11 @@ export class Central {
           if (done) return { value: undefined, done: true };
           const result = await iterator.next();
           if (result.done) {
-            // The platform ended the scan; free the gate as recv()'s Closed arm does in Rust,
-            // or every later scan on this Central would meet InProgress forever.
             await end();
             return { value: undefined, done: true };
           }
           return result;
         },
-        // A broken-out loop pays the stop inline; TS can await where Rust's Drop owes it.
         return: (): Promise<IteratorResult<ScanResult>> =>
           stop().then(() => ({ value: undefined, done: true })),
       }),
@@ -162,7 +141,6 @@ export class Central {
     return this.shared.backend.systemDevices(uuids);
   }
 
-  /** A handle for the device. Handles for one id share their discovery cache. */
   device(id: DeviceId | string): Device {
     const key = id as string;
     let state = this.shared.devices.get(key);
@@ -174,7 +152,6 @@ export class Central {
   }
 }
 
-/** One remote device: the connection, its services, and the GATT operations on them. */
 export class Device {
   readonly id: DeviceId;
   private readonly shared: CentralShared;
@@ -186,8 +163,6 @@ export class Device {
     this.state = state;
   }
 
-  /** Connects, retrying only Android's status 133. The timeout, when set, races the whole
-   * connect (every attempt); `cancelConnect` rejects it with `ERR_BLUETOOTH_CANCELLED`. */
   async connect(options: ConnectOptions = {}): Promise<void> {
     if (options.timeout === 0) throw bluetoothError("ERR_BLUETOOTH_TIMEOUT");
     let attemptsLeft = Math.max(1, options.maxAttempts ?? 1);
@@ -199,7 +174,6 @@ export class Device {
       rejectCancel = reject;
     });
     cancelSignal.catch(() => {});
-    // Registered in the shared map, so any handle for this id can cancel this connect.
     const slot: CancelSlot = { cancel: () => rejectCancel?.(cancelled) };
     const waiting = this.shared.connects.get(this.id) ?? new Set<CancelSlot>();
     this.shared.connects.set(this.id, waiting);
@@ -209,16 +183,13 @@ export class Device {
       for (;;) {
         const remaining = deadline === undefined ? Number.POSITIVE_INFINITY : deadline - Date.now();
         if (remaining <= 0) throw timedOut;
-        // Promise.resolve().then turns a backend that throws synchronously into a rejection.
         const attempt = Promise.resolve().then(() => this.shared.backend.connect(this.id));
         const timeoutSignal: Promise<never> =
           deadline === undefined
             ? NEVER_SETTLES
             : new Promise<never>((_, reject) => {
-                // No timer without a deadline: setTimeout clamps Infinity down to 1ms.
                 timer = setTimeout(() => reject(timedOut), remaining);
               });
-        // Losers of the race must settle silently, never as unhandled rejections.
         attempt.catch(() => {});
         timeoutSignal.catch(() => {});
         try {
@@ -242,8 +213,6 @@ export class Device {
     }
   }
 
-  /** Cancels every pending connect of this device; each resolves `ERR_BLUETOOTH_CANCELLED`.
-   * With nothing pending, this still resolves. */
   async cancelConnect(): Promise<void> {
     const waiting = this.shared.connects.get(this.id);
     if (waiting === undefined) return;
@@ -266,7 +235,6 @@ export class Device {
     return this.shared.backend.requestMtu(this.id, mtu);
   }
 
-  /** Discovers once; later calls, from any handle, return the shared cache. */
   async discoverServices(): Promise<Service[]> {
     if (this.state.services !== undefined) return cloneServices(this.state.services);
     const services = await this.shared.backend.discoverServices(this.id);
@@ -274,12 +242,10 @@ export class Device {
     return cloneServices(this.state.services);
   }
 
-  /** Plain getter: empty before discovery, never an error. */
   get services(): Service[] {
     return this.state.services === undefined ? [] : cloneServices(this.state.services);
   }
 
-  /** The lookup results are deep copies: the shared cache is Central-owned state. */
   service(uuid: string): Service {
     const parsed = parseUuid(uuid);
     const services = this.discovered();
@@ -304,14 +270,12 @@ export class Device {
     await this.shared.backend.writeCharacteristic(this.id, characteristic, value, writeType);
   }
 
-  /** Subscribing again keeps one logical subscription and returns a fresh stream. */
   async subscribe(uuid: string): Promise<AsyncIterable<ValueNotification>> {
     const characteristic = this.knownCharacteristic(uuid);
     await this.requireConnected();
     return this.shared.backend.subscribeCharacteristic(this.id, characteristic);
   }
 
-  /** Unsubscribes from the characteristic. Ok when not subscribed. */
   async unsubscribe(uuid: string): Promise<void> {
     const characteristic = this.knownCharacteristic(uuid);
     await this.requireConnected();
@@ -359,7 +323,6 @@ export class Device {
     throw bluetoothError("ERR_BLUETOOTH_DESCRIPTOR_NOT_FOUND");
   }
 
-  // A GATT op needs a device that is still connected; a dropped one reports Disconnected.
   private async requireConnected(): Promise<void> {
     if (!(await this.shared.backend.isConnected(this.id))) {
       throw bluetoothError("ERR_BLUETOOTH_DISCONNECTED");
@@ -367,7 +330,6 @@ export class Device {
   }
 }
 
-/** Picks the platform's central; until the NSH host ships one, every call answers Unsupported. */
 export function platformCentral(backend?: CentralBackend): Central {
   return new Central(backend ?? unsupportedBackend);
 }

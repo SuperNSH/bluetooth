@@ -1,13 +1,8 @@
-//! Apple bridge (CoreBluetooth): a central over `CBCentralManager` and a GATT server over
-//! `CBPeripheralManager`, each with its delegate on a dedicated dispatch queue. Every async call
-//! races a timeout, so nothing hangs; the pure mappings below are tested on every host.
-
 use std::sync::Arc;
 
 use crate::backend::{AdapterState, CentralBackend, CharacteristicProperties, ServerBackend, Uuid};
 use crate::error::ErrorKind;
 
-/// The adapter state a `CBManagerState` raw value maps to. Unknown values stay unknown.
 #[cfg_attr(not(target_vendor = "apple"), cfg_attr(not(test), expect(dead_code)))]
 fn cb_manager_state_to_adapter_state(state: isize) -> AdapterState {
     match state {
@@ -20,8 +15,6 @@ fn cb_manager_state_to_adapter_state(state: isize) -> AdapterState {
     }
 }
 
-/// The coded kind a `CBError` code maps to; codes with no better home are the platform's own
-/// failure.
 #[cfg_attr(not(target_vendor = "apple"), cfg_attr(not(test), expect(dead_code)))]
 fn cb_error_to_kind(code: isize) -> ErrorKind {
     match code {
@@ -38,8 +31,6 @@ fn cb_error_to_kind(code: isize) -> ErrorKind {
     }
 }
 
-/// The GATT server's authorisation failure: `None` when the app may serve, the kind to fail with
-/// otherwise. `CBManagerAuthorization` raw values.
 #[cfg_attr(not(target_vendor = "apple"), cfg_attr(not(test), expect(dead_code)))]
 fn cb_server_authorization_to_kind(status: isize) -> Option<ErrorKind> {
     match status {
@@ -48,30 +39,21 @@ fn cb_server_authorization_to_kind(status: isize) -> Option<ErrorKind> {
     }
 }
 
-/// Our characteristic properties from CoreBluetooth's raw bits. CoreBluetooth's two high bits mean
-/// "encryption required", not our reliable-write bits, so only the spec's byte carries over.
 #[cfg_attr(not(target_vendor = "apple"), cfg_attr(not(test), expect(dead_code)))]
 fn cb_characteristic_properties_from_cb(bits: usize) -> CharacteristicProperties {
     CharacteristicProperties::from_bits((bits & 0xFF) as u16)
 }
 
-/// CoreBluetooth property bits from ours; CoreBluetooth has no bits above the spec's byte.
 #[cfg_attr(not(target_vendor = "apple"), cfg_attr(not(test), expect(dead_code)))]
 fn cb_properties_bits_from_ours(properties: CharacteristicProperties) -> usize {
     (properties.bits() & 0xFF) as usize
 }
 
-/// The waiter-key form of a UUID string: the crate's canonical lowercase full form. CBUUID hands
-/// out uppercase 4/8-character short strings while registration uses our canonical form, so every
-/// waiter key must pass through here; `None` when the string is not a UUID.
 #[cfg_attr(not(target_vendor = "apple"), cfg_attr(not(test), expect(dead_code)))]
 fn cb_uuid_key(text: &str) -> Option<String> {
     Uuid::parse(text).ok().map(|uuid| uuid.as_str().to_owned())
 }
 
-/// The device half of a waiter key: NSUUID-shaped ids collapse to their canonical form so a
-/// caller's differently-cased DeviceId and the callback's spelling land on one key; anything
-/// else passes through verbatim.
 #[cfg_attr(not(target_vendor = "apple"), cfg_attr(not(test), expect(dead_code)))]
 fn cb_device_key(device: &str) -> String {
     match Uuid::parse(device) {
@@ -80,7 +62,6 @@ fn cb_device_key(device: &str) -> String {
     }
 }
 
-/// The platform's central backend, if this platform has one and it is implemented.
 pub fn central_backend() -> Option<Arc<dyn CentralBackend>> {
     #[cfg(not(target_vendor = "apple"))]
     {
@@ -92,7 +73,6 @@ pub fn central_backend() -> Option<Arc<dyn CentralBackend>> {
     }
 }
 
-/// The platform's server (peripheral role) backend, if this platform has one and it is implemented.
 pub fn server_backend() -> Option<Arc<dyn ServerBackend>> {
     #[cfg(not(target_vendor = "apple"))]
     {
@@ -180,7 +160,6 @@ mod tests {
         let read_notify = cb_characteristic_properties_from_cb(0x12);
         assert!(read_notify.contains(CharacteristicProperties::READ));
         assert!(read_notify.contains(CharacteristicProperties::NOTIFY));
-        // CoreBluetooth's notify-encryption bit must not become our reliable-write bit.
         let encrypted_notify = cb_characteristic_properties_from_cb(0x112);
         assert!(!encrypted_notify.contains(CharacteristicProperties::RELIABLE_WRITE));
         assert!(encrypted_notify.contains(CharacteristicProperties::NOTIFY));
@@ -213,7 +192,6 @@ mod tests {
         let canonical = "68753a44-37d1-4a50-a1c4-2af1b1d5f1bb";
         assert_eq!(cb_device_key(upper), canonical);
         assert_eq!(cb_device_key(canonical), canonical);
-        // Non-UUID ids have no canonical form and pass through untouched.
         assert_eq!(cb_device_key("watch"), "watch");
         assert_eq!(cb_device_key(""), "");
     }
@@ -259,13 +237,10 @@ mod native {
         cb_server_authorization_to_kind, cb_uuid_key,
     };
 
-    /// How long an operation waits for its CoreBluetooth callback before reporting `Timeout`.
     const GATT_TIMEOUT: Duration = Duration::from_secs(10);
     const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
     const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(30);
     const STATE_WAIT: Duration = Duration::from_secs(3);
-    /// Ceiling on a served characteristic value; a write whose end passes it is refused with
-    /// InvalidOffset rather than trusted to resize.
     const MAX_SERVED_VALUE: usize = 1024 * 1024;
 
     fn backend_error() -> BluetoothError {
@@ -276,8 +251,6 @@ mod native {
         lock.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    // A serial queue the managers deliver delegate callbacks on; CoreBluetooth retains it while
-    // the manager lives, so the `Retained` from creation can drop after init.
     unsafe extern "C" {
         fn dispatch_queue_create(label: *const c_char, attr: *const c_void) -> *mut c_void;
     }
@@ -292,8 +265,6 @@ mod native {
         }
     }
 
-    /// A CoreBluetooth object handle. The managers are thread-safe and every Rust-side field they
-    /// reach is lock-protected, so sharing the handle across the async runtime is sound.
     struct CbPtr<T>(Retained<T>);
 
     // SAFETY: see the struct comment; the ObjC runtime serialises the message sends themselves.
@@ -321,12 +292,9 @@ mod native {
         }
     }
 
-    /// Casts a delegate parameter to its documented CoreBluetooth class.
     unsafe fn as_cb<T>(object: &AnyObject) -> &T {
         unsafe { &*(object as *const AnyObject as *const T) }
     }
-
-    // ---- Foundation values as plain objects: this crate must not name Foundation types. ----
 
     fn class(name: &CStr) -> Option<&'static AnyClass> {
         AnyClass::get(name)
@@ -379,8 +347,6 @@ mod native {
         }
     }
 
-    /// A descriptor value as bytes: data stays bytes, strings and numbers become their textual
-    /// form, anything else is empty.
     unsafe fn foundation_bytes<O: objc2::Message + ?Sized>(object: &O) -> Vec<u8> {
         unsafe {
             let Some(data) = class(c"NSData") else {
@@ -478,8 +444,6 @@ mod native {
         }
     }
 
-    /// The peripheral's device key: NSUUID spelling canonicalised here, so every callback-side
-    /// key and map entry matches what registration built from the caller's DeviceId.
     unsafe fn peripheral_id<O: objc2::Message + ?Sized>(peripheral: &O) -> Option<String> {
         unsafe {
             let identifier: Option<Retained<AnyObject>> = msg_send![peripheral, identifier];
@@ -496,8 +460,6 @@ mod native {
         }
     }
 
-    /// The coded error a delegate callback's `NSError` maps to; `fallback` covers the no-error
-    /// case, which callers use when the callback itself implies the failure.
     fn ns_error_to_bt(error: Option<&AnyObject>, fallback: ErrorKind) -> BluetoothError {
         match error {
             Some(error) => {
@@ -507,8 +469,6 @@ mod native {
             None => BluetoothError::new(fallback),
         }
     }
-
-    // ---- One-shot waiters, keyed by `"<device>|<uuid>"` (or a bare word on the server). ----
 
     type SlotWaiter<T> = (u64, oneshot::Sender<Result<T, BluetoothError>>);
     type SlotMap<T> = HashMap<String, Vec<SlotWaiter<T>>>;
@@ -526,7 +486,6 @@ mod native {
             }
         }
 
-        /// Registers a waiter under `key`; the id identifies it for a timed-out `discard`.
         fn register(&self, key: &str) -> (u64, oneshot::Receiver<Result<T, BluetoothError>>) {
             let (sender, receiver) = oneshot::channel();
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -548,7 +507,6 @@ mod native {
             }
         }
 
-        /// Drops one timed-out waiter so the slot map cannot grow without bound.
         fn discard(&self, key: &str, id: u64) {
             let mut map = locked(&self.waiters);
             if let Some(waiters) = map.get_mut(key) {
@@ -574,8 +532,6 @@ mod native {
         }
     }
 
-    /// Races a waiter against a deadline; a dropped slot is the platform failing silently and a
-    /// timeout deregisters the dead sender.
     async fn settle<T>(
         slots: &Slots<T>,
         key: &str,
@@ -593,14 +549,10 @@ mod native {
         }
     }
 
-    /// The failure a device drop resolves every waiter of that device with.
     fn dropped<T>() -> Result<T, BluetoothError> {
         Err(BluetoothError::new(ErrorKind::Disconnected))
     }
 
-    // ---- The central role. ----
-
-    /// Every characteristic and descriptor handle a discovery built, with its portable copy.
     #[derive(Default)]
     struct DeviceObjects {
         characteristics: HashMap<String, (CbPtr<CBCharacteristic>, Characteristic)>,
@@ -664,7 +616,6 @@ mod native {
             }
         }
 
-        /// Ends every pending operation of a device that disconnected.
         fn fail_device(&self, device: &str) {
             let prefix = format!("{device}|");
             self.waiters.connect.fail_prefix(&prefix, dropped());
@@ -679,7 +630,6 @@ mod native {
             self.waiters.rssi.fail_prefix(&prefix, dropped());
             self.waiters.disconnect.fail_prefix(&prefix, dropped());
             locked(&self.objects).remove(device);
-            // A dropped link stops the discovery chain; the waiter above got its answer.
             locked(&self.discovery).remove(device);
             locked(&self.notify_tx).retain(|key, _| !key.starts_with(&prefix));
         }
@@ -687,7 +637,6 @@ mod native {
 
     define_class!(
         // SAFETY: NSObject has no subclassing requirements and no callback drops a CoreBluetooth
-        // object the backend still owns.
         #[unsafe(super(NSObject))]
         #[thread_kind = AnyThread]
         #[ivars = Arc<CentralShared>]
@@ -741,7 +690,6 @@ mod native {
                 let Some(device) = device else {
                     return;
                 };
-                // The peripheral's delegate only receives callbacks once set here.
                 let _: () = unsafe { msg_send![peripheral, setDelegate: self] };
                 shared.waiters.connect.resolve(&connect_key(&device), Ok(()));
                 let _ = shared
@@ -763,7 +711,6 @@ mod native {
                 };
                 let failure = ns_error_to_bt(error, ErrorKind::ConnectFailed);
                 let failure = if failure.kind() == ErrorKind::Backend {
-                    // A connect failure with no mapped code is still a connect failure.
                     BluetoothError::new(ErrorKind::ConnectFailed)
                         .with_status(failure.status().unwrap_or_default())
                 } else {
@@ -791,7 +738,6 @@ mod native {
                     .waiters
                     .disconnect
                     .resolve(&disconnect_key(&device), Ok(()));
-                // A link drop also ends any connect still waiting on this device.
                 shared.waiters.connect.resolve(
                     &connect_key(&device),
                     Err(BluetoothError::new(ErrorKind::Disconnected)),
@@ -820,8 +766,6 @@ mod native {
                         .unwrap_or_default()
                 };
                 let mut progress = locked(&shared.discovery);
-                // Only a discovery the backend started has an entry; a late callback with none
-                // in flight belongs to no waiter and is ignored.
                 let Some(entry) = progress.get_mut(&device) else {
                     return;
                 };
@@ -872,7 +816,6 @@ mod native {
                 if error.is_some() {
                     entry.failed = true;
                 }
-                // Descriptor discovery closes the chain; each of its callbacks decrements.
                 for characteristic in &characteristics {
                     unsafe { cb_peripheral.discoverDescriptorsForCharacteristic(characteristic) };
                 }
@@ -1080,8 +1023,6 @@ mod native {
         }
     }
 
-    /// The connect waiter's key; registration and every callback must build it identically, so
-    /// the device half canonicalises on both paths.
     fn connect_key(device: &str) -> String {
         format!("{}|connect", cb_device_key(device))
     }
@@ -1090,9 +1031,6 @@ mod native {
         format!("{}|disconnect", cb_device_key(device))
     }
 
-    /// The device and characteristic key a callback's object identifies, through the
-    /// characteristic's service back to its peripheral. The uuid passes through `cb_uuid_key` so
-    /// CBUUID's short uppercase spelling matches the registration's canonical form.
     fn characteristic_keys(characteristic: &AnyObject) -> Option<(String, String)> {
         let device = unsafe {
             let service: Option<Retained<AnyObject>> = msg_send![characteristic, service];
@@ -1138,7 +1076,6 @@ mod native {
                 }
             };
             let raw_rssi: isize = msg_send![rssi, integerValue];
-            // 127 is CoreBluetooth's "not available" marker.
             let rssi = if (-128..=127).contains(&raw_rssi) && raw_rssi != 127 {
                 Some(raw_rssi as i8)
             } else {
@@ -1174,7 +1111,6 @@ mod native {
         }
     }
 
-    /// Ends a discovery: one walk builds the portable tree and captures the live handles.
     unsafe fn collect_services(
         peripheral: &AnyObject,
     ) -> Result<(Vec<Service>, DeviceObjects), BluetoothError> {
@@ -1274,10 +1210,8 @@ mod native {
             .resolve(&format!("{device}|services"), outcome);
     }
 
-    /// The central backend over a `CBCentralManager`.
     pub struct CoreBluetoothCentral {
         manager: Option<CbPtr<CBCentralManager>>,
-        // Managers hold their delegate weakly; this pin keeps it delivering callbacks.
         _delegate: CbPtr<CentralDelegate>,
         shared: Arc<CentralShared>,
     }
@@ -1314,7 +1248,6 @@ mod native {
                 .ok_or_else(|| BluetoothError::new(ErrorKind::DeviceNotFound))
         }
 
-        /// The adapter state, waiting briefly for the first callback when it is not known yet.
         async fn adapter_state_ready(&self) -> Result<AdapterState, BluetoothError> {
             let manager = self.manager()?;
             let read_now = || -> AdapterState {
@@ -1475,7 +1408,6 @@ mod native {
                 )
                 .await;
                 if matches!(outcome, Err(ref error) if error.kind() == ErrorKind::Timeout) {
-                    // CoreBluetooth never times a pending connect out itself.
                     let _: () = unsafe {
                         msg_send![manager.get(), cancelPeripheralConnection: peripheral.get()]
                     };
@@ -1566,7 +1498,6 @@ mod native {
             let id = id.clone();
             Box::pin(async move {
                 let peripheral = self.peripheral(&id)?;
-                // iOS has no MTU request; the write ceiling is the negotiated ATT payload.
                 let ceiling = unsafe {
                     peripheral
                         .get()
@@ -1592,7 +1523,6 @@ mod native {
                 let device = cb_device_key(id.as_str());
                 let key = format!("{device}|services");
                 {
-                    // One discovery per device: a second would reset the first's counters.
                     let mut discovery = locked(&self.shared.discovery);
                     if discovery.contains_key(&device) {
                         return Err(BluetoothError::new(ErrorKind::InProgress));
@@ -1611,7 +1541,6 @@ mod native {
                 )
                 .await;
                 if matches!(outcome, Err(ref error) if error.kind() == ErrorKind::Timeout) {
-                    // The chain will not complete on its own; free the retry gate.
                     locked(&self.shared.discovery).remove(&device);
                 }
                 outcome
@@ -1692,7 +1621,6 @@ mod native {
                     ]
                 };
                 match waiter {
-                    // Without-response resolves once the value is sent.
                     None => Ok(()),
                     Some((waiter_id, waiter)) => {
                         settle(
@@ -1887,7 +1815,6 @@ mod native {
                 .ok_or_else(|| BluetoothError::new(ErrorKind::DescriptorNotFound))
         }
 
-        /// Finds the peripheral by id, retrieving it from the system when only known there.
         fn retrieve_peripheral(
             &self,
             id: &DeviceId,
@@ -1897,8 +1824,6 @@ mod native {
                 return Ok(peripheral);
             }
             let manager = self.manager()?;
-            // NSUUID rejects short spellings, so retrieval uses the canonical form the map key
-            // uses; non-UUID ids still fail the NSUUID construction with a coded error.
             let uuid = ns_string(&device).ok_or_else(backend_error)?;
             let nsuuid_class = class(c"NSUUID").ok_or_else(backend_error)?;
             let nsuuid: Option<Retained<AnyObject>> =
@@ -1925,8 +1850,6 @@ mod native {
     pub fn central_backend() -> Arc<dyn CentralBackend> {
         Arc::new(CoreBluetoothCentral::new())
     }
-
-    // ---- The server role. ----
 
     struct ServerShared {
         state: Mutex<AdapterState>,
@@ -1964,7 +1887,6 @@ mod native {
 
     define_class!(
         // SAFETY: NSObject has no subclassing requirements and no callback drops a CoreBluetooth
-        // object the backend still owns.
         #[unsafe(super(NSObject))]
         #[thread_kind = AnyThread]
         #[ivars = Arc<ServerShared>]
@@ -1981,7 +1903,6 @@ mod native {
                 *locked(&shared.state) = state;
                 let _ = shared.state_tx.send(state);
                 if state != AdapterState::On {
-                    // A state below poweredOn stops an advertisement we may be starting.
                     let kind = match state {
                         AdapterState::Unauthorized => ErrorKind::Unauthorized,
                         _ => ErrorKind::AdvertiseFailed,
@@ -2015,7 +1936,6 @@ mod native {
                 error: Option<&AnyObject>,
             ) {
                 let shared = self.ivars();
-                // The key must land on the canonical form registration used.
                 let Some(uuid) = cb_uuid_key(&unsafe { cb_uuid_string(service) }) else {
                     return;
                 };
@@ -2121,8 +2041,6 @@ mod native {
                         continue;
                     };
                     let key = ServerShared::char_key(&service, &characteristic);
-                    // A hostile offset must not reach the resize or the slicing; ATT allows at
-                    // most the current length, and the sum is checked before it is trusted.
                     let stored_len = locked(&shared.values).get(&key).map_or(0, Vec::len);
                     let Some(end) = offset.checked_add(data.len()) else {
                         invalid_offset = true;
@@ -2135,7 +2053,6 @@ mod native {
                     {
                         let mut values = locked(&shared.values);
                         let stored = values.entry(key).or_default();
-                        // A write extends the stored value; the ack must cover the bytes.
                         if stored.len() < end {
                             stored.resize(end, 0);
                         }
@@ -2151,8 +2068,6 @@ mod native {
                         },
                     });
                 }
-                // CoreBluetooth wants exactly one answer for the whole batch; with no usable
-                // request a nil response still satisfies the contract without touching state.
                 let result = if invalid_offset {
                     CBATTError::InvalidOffset.0
                 } else {
@@ -2175,15 +2090,12 @@ mod native {
         }
     }
 
-    /// A nil request is a no-op on the ObjC side, so an unusable batch still gets one answer.
     unsafe fn respond(manager: &AnyObject, request: Option<&AnyObject>, result: isize) {
         unsafe {
             let _: () = msg_send![manager, respondToRequest: request, withResult: result];
         }
     }
 
-    /// The service and characteristic uuids a served characteristic carries, both in the
-    /// canonical form the registration keys use.
     fn server_char_keys(characteristic: &AnyObject) -> Option<(Uuid, Uuid)> {
         let service_uuid = unsafe {
             let service: Option<Retained<AnyObject>> = msg_send![characteristic, service];
@@ -2196,10 +2108,8 @@ mod native {
         ))
     }
 
-    /// The GATT server backend over a `CBPeripheralManager`.
     pub struct CoreBluetoothServer {
         manager: Option<CbPtr<CBPeripheralManager>>,
-        // Managers hold their delegate weakly; this pin keeps it delivering callbacks.
         _delegate: CbPtr<ServerDelegate>,
         shared: Arc<ServerShared>,
     }
@@ -2229,7 +2139,6 @@ mod native {
             self.manager.as_ref().ok_or_else(backend_error)
         }
 
-        /// The adapter state, waiting briefly for the first callback when it is not known yet.
         async fn state_ready(&self) -> Result<AdapterState, BluetoothError> {
             let manager = self.manager()?;
             let read_now = || -> AdapterState {
@@ -2277,7 +2186,6 @@ mod native {
                 if locked(&self.shared.services).contains_key(service.uuid.as_str()) {
                     return Err(BluetoothError::new(ErrorKind::ServerFailed));
                 }
-                // The build's Foundation handles are not Send; their scope ends before the await.
                 let (mutable, built_handles) = {
                     let built = service
                         .characteristics
@@ -2362,7 +2270,6 @@ mod native {
                 }
                 let advertise_key = "advertising";
                 let (waiter_id, waiter) = self.shared.advertising.register(advertise_key);
-                // The dictionary is Foundation-owned and not Send; scope it to the send.
                 {
                     let dict = mutable_dictionary().ok_or_else(backend_error)?;
                     if let Some(name) = &options.local_name {
@@ -2509,7 +2416,6 @@ mod native {
             if properties.intersects(CbProps::Write.union(CbProps::WriteWithoutResponse)) {
                 permissions |= CBAttributePermissions::Writeable;
             }
-            // A nil value makes every read and write arrive as a request we serve from state.
             let built = CBMutableCharacteristic::initWithType_properties_value_permissions(
                 CBMutableCharacteristic::alloc(),
                 &uuid,
@@ -2529,7 +2435,6 @@ mod native {
         }
     }
 
-    /// Our `Descriptor` carries no value, so served descriptors publish an empty string.
     unsafe fn build_mutable_descriptor(
         uuid: &Uuid,
     ) -> Result<Retained<CBMutableDescriptor>, BluetoothError> {

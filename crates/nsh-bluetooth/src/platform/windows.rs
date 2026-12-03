@@ -1,15 +1,9 @@
-//! Windows bridge: WinRT BluetoothLE (central and server roles). Pure mapping and codec helpers
-//! compile and test on every host; the native implementation is Windows-only and backs both
-//! selectors.
-
 use std::sync::Arc;
 
 use crate::backend::{AdapterState, CentralBackend, DeviceId, ServerBackend, Uuid};
 use crate::error::ErrorKind;
 
-/// A `Windows.Devices.Radios.RadioState` value to its adapter state: `1` is on, `2` (off) and `3`
-/// (disabled) are powered off, everything else is not known yet.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))] // test-only off-target; the backend uses it on Windows
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn radio_state_to_adapter_state(state: i32) -> AdapterState {
     match state {
         1 => AdapterState::On,
@@ -18,19 +12,17 @@ fn radio_state_to_adapter_state(state: i32) -> AdapterState {
     }
 }
 
-/// A `GattCommunicationStatus` value to the error it is; `None` (status 0) is success.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))] // test-only off-target; the backend uses it on Windows
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn gatt_status_to_kind(status: i32) -> Option<ErrorKind> {
     match status {
         0 => None,
-        1 => Some(ErrorKind::Disconnected), // Unreachable: the link dropped mid-call
-        3 => Some(ErrorKind::Unauthorized), // AccessDenied
-        _ => Some(ErrorKind::Backend),      // ProtocolError and anything newer
+        1 => Some(ErrorKind::Disconnected),
+        3 => Some(ErrorKind::Unauthorized),
+        _ => Some(ErrorKind::Backend),
     }
 }
 
-/// An HRESULT to its kind: the few WinRT carries distinctly, `Backend` for the rest.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))] // test-only off-target; the backend uses it on Windows
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn winrt_error_to_kind(hresult: i32) -> ErrorKind {
     const E_ACCESSDENIED: i32 = 0x8007_0005_u32 as i32;
     const E_NOTFOUND: i32 = 0x8007_0490_u32 as i32;
@@ -46,28 +38,23 @@ fn winrt_error_to_kind(hresult: i32) -> ErrorKind {
     }
 }
 
-/// The device id is the Bluetooth address in decimal, as the scan builds it.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))] // test-only off-target; the backend uses it on Windows
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn device_address(id: &DeviceId) -> Option<u64> {
     let address = id.as_str().parse().ok()?;
-    // A Bluetooth address is six bytes; zero is WinRT's "no address".
     (0 < address && address <= 0xFFFF_FFFF_FFFF).then_some(address)
 }
 
-/// The Bluetooth address back into the id form the scan builds.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))] // test-only off-target; the backend uses it on Windows
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn address_device_id(address: u64) -> DeviceId {
     DeviceId::new(address.to_string())
 }
 
-/// A UUID to its big-endian 128-bit value; GUIDs carry exactly that in `from_u128`.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))] // test-only off-target; the backend uses it on Windows
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn uuid_to_u128(uuid: &Uuid) -> Option<u128> {
     u128::from_str_radix(&uuid.as_str().replace('-', ""), 16).ok()
 }
 
-/// A big-endian 128-bit value back into the canonical lowercase UUID form.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))] // test-only off-target; the backend uses it on Windows
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn u128_to_uuid(value: u128) -> Option<Uuid> {
     let text = format!("{value:032x}");
     let parsed = Uuid::parse(&format!(
@@ -81,13 +68,11 @@ fn u128_to_uuid(value: u128) -> Option<Uuid> {
     parsed.ok()
 }
 
-/// WinRT reports signal strengths as i16; the shared types carry i8.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))] // test-only off-target; the backend uses it on Windows
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn i16_to_i8(value: i16) -> i8 {
     value.clamp(i8::MIN as i16, i8::MAX as i16) as i8
 }
 
-/// The platform's central backend, if this platform has one and it is implemented.
 pub fn central_backend() -> Option<Arc<dyn CentralBackend>> {
     #[cfg(not(target_os = "windows"))]
     {
@@ -99,7 +84,6 @@ pub fn central_backend() -> Option<Arc<dyn CentralBackend>> {
     }
 }
 
-/// The platform's server (peripheral role) backend, if this platform has one and it is implemented.
 pub fn server_backend() -> Option<Arc<dyn ServerBackend>> {
     #[cfg(not(target_os = "windows"))]
     {
@@ -159,35 +143,22 @@ mod native {
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoIncrementMTAUsage, CoInitializeEx};
     use windows::core::{GUID, HSTRING, IInspectable};
 
-    /// Every stream this backend hands out matches the shared stream capacity.
     const CHANNEL_CAPACITY: usize = 32;
-    /// One GATT operation may take this long before the call reports `Timeout`.
     const GATT_OP_TIMEOUT: Duration = Duration::from_secs(10);
-    /// Connecting pairs the link and runs one uncached service probe; it gets longer.
     const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-    /// Advertising must report itself started within this window or the start failed.
     const START_TIMEOUT: Duration = Duration::from_secs(5);
-    /// The PDU size reported before the first `MaxPduSizeChanged`.
     const DEFAULT_MTU: u16 = 27;
-    /// The 16-bit Client Characteristic Configuration descriptor; Windows rejects direct writes
-    /// to it, and subscribe/unsubscribe own it.
     const CCCD_SUFFIX: &str = "00002902-0000-1000-8000-00805f9b34fb";
 
-    // WinRT needs an apartment. The MTA is registered once for the process and never released:
-    // tokio worker threads come and go, so a per-thread init cannot own the lifetime.
     static APARTMENT: OnceLock<()> = OnceLock::new();
 
     fn init_apartment() {
         let _ = APARTMENT.get_or_init(|| unsafe {
-            // S_FALSE (already MTA) and RPC_E_CHANGED_MODE (already STA) are both fine.
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            // Keeps every uninitialized thread usable as implicit MTA.
             let _ = CoIncrementMTAUsage();
         });
     }
 
-    /// Races a WinRT operation with a deadline. The clone keeps the operation cancellable once
-    /// the timeout drops the future; pass an operation binding, never a bare call.
     macro_rules! race {
         ($op:expr, $limit:expr) => {{
             let operation = $op;
@@ -202,14 +173,11 @@ mod native {
         }};
     }
 
-    /// Waits for a request operation inside a WinRT callback: the bounded poll plus one final
-    /// GetResults keep a slow completion from hanging the callback thread.
     macro_rules! request_now {
         ($op:expr) => {{
             let operation = $op;
             for _ in 0..50 {
                 match operation.Status() {
-                    // Status 0 is `Started`; anything else can hand over its results.
                     Ok(status) if status.0 == 0 => std::thread::sleep(Duration::from_millis(2)),
                     _ => break,
                 }
@@ -223,7 +191,6 @@ mod native {
         BluetoothError::new(winrt_error_to_kind(code)).with_status(i64::from(code))
     }
 
-    /// A failed GATT status as a coded error, with the platform status attached.
     fn gatt_err(status: i32, fallback: ErrorKind) -> BluetoothError {
         let kind = gatt_status_to_kind(status).unwrap_or(fallback);
         BluetoothError::new(kind).with_status(i64::from(status))
@@ -255,10 +222,6 @@ mod native {
         u128_to_uuid(guid.to_u128())
     }
 
-    // ---------------------------------------------------------------------------------------------
-    // Central role
-    // ---------------------------------------------------------------------------------------------
-
     struct Shared {
         radio: Option<Radio>,
         radio_token: Option<i64>,
@@ -276,7 +239,6 @@ mod native {
 
     impl Drop for ActiveScan {
         fn drop(&mut self) {
-            // Stop-then-revoke on every path: stop, lost claim, backend drop.
             let _ = self.watcher.Stop();
             let _ = self.watcher.RemoveReceived(self.token);
         }
@@ -298,8 +260,6 @@ mod native {
         characteristics: HashMap<Uuid, (Uuid, GattCharacteristic)>,
         descriptors: HashMap<(Uuid, Uuid), GattDescriptor>,
         notify: HashMap<Uuid, NotifySub>,
-        /// Serialises this device's CCCD writes with their map updates, so a subscribe's
-        /// write+insert cannot interleave with an unsubscribe's remove+write.
         notify_gate: Arc<tokio::sync::Mutex<()>>,
         discovered: Vec<Service>,
         mtu: u16,
@@ -313,14 +273,12 @@ mod native {
 
     impl Drop for NotifySub {
         fn drop(&mut self) {
-            // Unsubscribe, replacement and connection teardown all drop a sub exactly once.
             let _ = self.characteristic.RemoveValueChanged(self.token);
         }
     }
 
     impl Drop for ConnectedDevice {
         fn drop(&mut self) {
-            // Every token is revoked before its owner closes, so no handler runs after the drop.
             self.notify.clear();
             for (_, service) in self.services.drain() {
                 let _ = service.Close();
@@ -334,7 +292,6 @@ mod native {
         }
     }
 
-    /// The WinRT central: one radio, one watcher, one live connection object per device.
     pub(super) struct WindowsCentral {
         shared: Arc<Mutex<Shared>>,
     }
@@ -355,8 +312,6 @@ mod native {
             }
         }
 
-        /// The GATT object of a characteristic, or the code for what is missing. The guard is
-        /// released before the value is used, so no lock crosses an await.
         fn gatt_characteristic(
             &self,
             address: u64,
@@ -374,7 +329,6 @@ mod native {
             Ok((characteristic.clone(), service_uuid.clone()))
         }
 
-        /// The GATT object of a descriptor, with the same locking rules as above.
         fn gatt_descriptor(
             &self,
             address: u64,
@@ -396,7 +350,6 @@ mod native {
         }
     }
 
-    /// The adapter's radio, fetched once; the call also installs the state-change handler once.
     async fn radio(shared: &Arc<Mutex<Shared>>) -> Result<Radio, BluetoothError> {
         if let Some(radio) = &lock(shared).radio {
             return Ok(radio.clone());
@@ -425,13 +378,11 @@ mod native {
             shared.radio = Some(radio.clone());
             Ok(radio)
         } else {
-            // Another call won the race; drop the duplicate registration.
             let _ = radio.RemoveStateChanged(token);
             Ok(shared.radio.as_ref().cloned().unwrap_or(radio))
         }
     }
 
-    /// One advertisement as a scan result; every field is best-effort, like the platform reports.
     fn scan_result(args: &BluetoothLEAdvertisementReceivedEventArgs) -> ScanResult {
         let address = args.BluetoothAddress().unwrap_or(0);
         let mut local_name = None;
@@ -443,7 +394,6 @@ mod native {
             {
                 local_name = Some(name.to_string());
             }
-            // The shared type carries one blob, so the first manufacturer section stands for all.
             if let Ok(sections) = advertisement.ManufacturerData()
                 && sections.Size().unwrap_or(0) > 0
                 && let Ok(section) = sections.GetAt(0)
@@ -491,7 +441,7 @@ mod native {
         ) -> BackendFuture<'_, Result<broadcast::Receiver<AdapterState>, BluetoothError>> {
             let shared = Arc::clone(&self.shared);
             Box::pin(async move {
-                radio(&shared).await?; // the radio call installs the handler exactly once
+                radio(&shared).await?;
                 Ok(lock(&shared).state_tx.subscribe())
             })
         }
@@ -550,8 +500,6 @@ mod native {
                     return Err(start_failed());
                 }
                 let receiver = tx.subscribe();
-                // The slot is claimed in one lock hold: a concurrent start that slipped past
-                // the early check loses here, and its scan drops to a stopped watcher.
                 let scan = ActiveScan { watcher, token };
                 let mut shared = lock(&shared);
                 if shared.scan.is_some() {
@@ -566,7 +514,6 @@ mod native {
         fn stop_scan(&self) -> BackendFuture<'_, Result<(), BluetoothError>> {
             let shared = Arc::clone(&self.shared);
             Box::pin(async move {
-                // Taking the scan drops it, which stops the watcher and revokes the token.
                 lock(&shared).scan.take();
                 Ok(())
             })
@@ -577,7 +524,6 @@ mod native {
             service_uuids: &[Uuid],
         ) -> BackendFuture<'_, Result<Vec<DeviceInfo>, BluetoothError>> {
             let shared = Arc::clone(&self.shared);
-            // The future outlives the caller's slice; it carries its own copy.
             let service_uuids = service_uuids.to_vec();
             Box::pin(async move {
                 let shared = lock(&shared);
@@ -618,8 +564,6 @@ mod native {
                     BluetoothLEDevice::FromBluetoothAddressAsync(address).map_err(winrt_err)?,
                     CONNECT_TIMEOUT
                 )?;
-                // The link forms on the first GATT use, so the session and an uncached service
-                // probe are the connect proper.
                 let device_id = device.BluetoothDeviceId().map_err(winrt_err)?;
                 let session = match race!(
                     GattSession::FromDeviceIdAsync(&device_id).map_err(winrt_err)?,
@@ -655,7 +599,6 @@ mod native {
                                 .is_ok_and(|status| status == BluetoothConnectionStatus::Connected)
                         });
                         if !connected {
-                            // Dropping the entry revokes its handlers and closes the GATT objects.
                             let mut shared = lock(&shared);
                             if shared.devices.remove(&address).is_some() {
                                 let _ = shared.connection_tx.send(ConnectionEvent::Disconnected(
@@ -757,7 +700,6 @@ mod native {
                 match device.ConnectionStatus() {
                     Ok(status) if status == BluetoothConnectionStatus::Connected => Ok(true),
                     Ok(_) => {
-                        // The event handler may lag; a stale entry is cleaned up here.
                         let mut shared = lock(&shared);
                         if shared.devices.remove(&address).is_some() {
                             let _ = shared
@@ -778,7 +720,6 @@ mod native {
                 let Some(address) = device_address(&id) else {
                     return Err(BluetoothError::new(ErrorKind::InvalidIdentifiers));
                 };
-                // WinRT reports RSSI only from advertisements; the last one seen stands in.
                 lock(&shared)
                     .known
                     .get(&address)
@@ -803,7 +744,6 @@ mod native {
                     .get(&address)
                     .map(|entry| entry.session.clone())
                     .ok_or_else(|| BluetoothError::new(ErrorKind::DeviceNotConnected))?;
-                // WinRT negotiates the PDU size itself; the live value is the answer.
                 session
                     .MaxPduSize()
                     .map_err(|_| BluetoothError::new(ErrorKind::MtuChangeFailed))
@@ -834,7 +774,6 @@ mod native {
                 if status != GattCommunicationStatus::Success {
                     return Err(gatt_err(status.0, ErrorKind::ServicesDiscoveryFailed));
                 }
-                // Collection views are not Send; they are read out inside a scope of their own.
                 let gatt_service_list = {
                     let services_view = result.Services().map_err(winrt_err)?;
                     let mut list = Vec::new();
@@ -877,7 +816,6 @@ mod native {
                         let properties = gatt_characteristic
                             .CharacteristicProperties()
                             .map_err(winrt_err)?;
-                        // Descriptors are best-effort: a characteristic stays usable without them.
                         let mut descriptors = Vec::new();
                         if let Ok(operation) = gatt_characteristic.GetDescriptorsAsync()
                             && let Ok(result) = race!(operation, GATT_OP_TIMEOUT)
@@ -984,7 +922,6 @@ mod native {
                     WriteType::WithResponse => GattWriteOption::WriteWithResponse,
                     WriteType::WithoutResponse => GattWriteOption::WriteWithoutResponse,
                 };
-                // The buffer is scoped: an IBuffer is not Send, so it dies before the await.
                 let operation = {
                     let buffer = bytes_buffer(&data).map_err(winrt_err)?;
                     gatt.WriteValueWithOptionAsync(&buffer, option)
@@ -1016,7 +953,6 @@ mod native {
                 let notify_failed =
                     || BluetoothError::new(ErrorKind::CharacteristicNotifyChangeFailed);
                 let properties = gatt.CharacteristicProperties().map_err(winrt_err)?;
-                // Indications win when both are offered, matching the CCCD rules.
                 let config = if properties.0 & 0x20 != 0 {
                     GattClientCharacteristicConfigurationDescriptorValue::Indicate
                 } else if properties.0 & 0x10 != 0 {
@@ -1031,7 +967,6 @@ mod native {
                         return Err(BluetoothError::new(ErrorKind::DeviceNotConnected));
                     };
                     if let Some(sub) = entry.notify.get(&characteristic.uuid) {
-                        // One logical subscription: a fresh receiver over the live stream.
                         let tx = sub.tx.clone();
                         return Ok(tx.subscribe());
                     }
@@ -1047,7 +982,6 @@ mod native {
                 };
                 let (tx, _) = broadcast::channel(CHANNEL_CAPACITY);
                 let handler_tx = tx.clone();
-                // The handler is not Send; it is scoped away before the CCCD await.
                 let token = {
                     let handler =
                         TypedEventHandler::<GattCharacteristic, GattValueChangedEventArgs>::new(
@@ -1070,10 +1004,7 @@ mod native {
                         );
                     gatt.ValueChanged(&handler).map_err(|_| notify_failed())?
                 };
-                // Held through the config write and the insert: an unsubscribe's remove+clear
-                // cannot land between them and leave this subscription dead.
                 let _gate = gate.lock().await;
-                // From here to the insert, any failure leaves no sub: revoke the handler.
                 let operation =
                     match gatt.WriteClientCharacteristicConfigurationDescriptorAsync(config) {
                         Ok(operation) => operation,
@@ -1101,8 +1032,6 @@ mod native {
                     let _ = gatt.RemoveValueChanged(token);
                     return Err(BluetoothError::new(ErrorKind::DeviceNotConnected));
                 };
-                // The lock was released across the CCCD await; a concurrent subscribe may
-                // have won. It keeps its registration, and ours is revoked by hand.
                 if let Some(winner) = entry.notify.get(&characteristic.uuid) {
                     let winner_tx = winner.tx.clone();
                     drop(shared);
@@ -1140,7 +1069,6 @@ mod native {
                     };
                     entry.notify_gate.clone()
                 };
-                // Held through the remove and the CCCD clear, against subscribe's write+insert.
                 let _gate = gate.lock().await;
                 let sub = {
                     let mut shared = lock(&shared);
@@ -1152,7 +1080,6 @@ mod native {
                 let Some(sub) = sub else {
                     return Ok(());
                 };
-                // The sub drops here however the write ends, revoking its handler token.
                 let status = race!(
                     sub.characteristic
                         .WriteClientCharacteristicConfigurationDescriptorAsync(
@@ -1211,11 +1138,9 @@ mod native {
                     return Err(BluetoothError::new(ErrorKind::InvalidIdentifiers));
                 };
                 if descriptor.uuid.as_str().ends_with(CCCD_SUFFIX) {
-                    // The CCCD belongs to subscribe/unsubscribe on Windows.
                     return Err(BluetoothError::new(ErrorKind::DescriptorWriteNotAllowed));
                 }
                 let gatt = self.gatt_descriptor(address, &descriptor)?;
-                // The buffer is scoped: an IBuffer is not Send, so it dies before the await.
                 let operation = {
                     let buffer = bytes_buffer(&data).map_err(winrt_err)?;
                     gatt.WriteValueAsync(&buffer).map_err(winrt_err)?
@@ -1240,17 +1165,13 @@ mod native {
     impl Drop for WindowsCentral {
         fn drop(&mut self) {
             let mut shared = lock(&self.shared);
-            shared.scan.take(); // ActiveScan's Drop stops the watcher and revokes the token.
+            shared.scan.take();
             shared.devices.clear();
             if let (Some(radio), Some(token)) = (shared.radio.clone(), shared.radio_token.take()) {
                 let _ = radio.RemoveStateChanged(token);
             }
         }
     }
-
-    // ---------------------------------------------------------------------------------------------
-    // Server role
-    // ---------------------------------------------------------------------------------------------
 
     struct ServerShared {
         services: HashMap<Uuid, ServedService>,
@@ -1302,12 +1223,10 @@ mod native {
         }
     }
 
-    /// The WinRT server: `GattServiceProvider`s per service plus a publisher for the local name.
     pub(super) struct WindowsServer {
         shared: Arc<Mutex<ServerShared>>,
     }
 
-    /// Registers the read and write handlers of one served characteristic.
     fn build_local_characteristic(
         shared: &Arc<Mutex<ServerShared>>,
         service_uuid: Uuid,
@@ -1316,7 +1235,6 @@ mod native {
         value: Vec<u8>,
     ) -> Result<LocalCharacteristic, BluetoothError> {
         let weak = Arc::downgrade(shared);
-        // Each handler takes its own copy; the read closure moves the originals in.
         let write_service_uuid = service_uuid.clone();
         let write_characteristic_uuid = characteristic_uuid.clone();
         let read_handler =
@@ -1328,15 +1246,11 @@ mod native {
                     let Some(args) = args.as_ref() else {
                         return Ok(());
                     };
-                    // The deferral holds the request window open: without it the peer's
-                    // request can die before this handler fetched it.
                     let deferral = args.GetDeferral().ok();
                     let Some(request) = (match args.GetRequestAsync() {
                         Ok(operation) => request_now!(operation),
                         Err(_) => None,
                     }) else {
-                        // No request means nothing to answer through; closing the deferral
-                        // ends our window so the stack's own error path resolves the peer.
                         if let Some(deferral) = &deferral {
                             let _ = deferral.Complete();
                         }
@@ -1354,7 +1268,6 @@ mod native {
                         characteristic_uuid: characteristic_uuid.clone(),
                         kind: GattRequestKind::Read { offset },
                     });
-                    // An offset past the value is the protocol's invalid-offset error.
                     if offset > value.len() {
                         let _ = request.RespondWithProtocolError(0x07);
                     } else if let Ok(buffer) = bytes_buffer(&value[offset..]) {
@@ -1382,15 +1295,11 @@ mod native {
                     let Some(args) = args.as_ref() else {
                         return Ok(());
                     };
-                    // The deferral holds the request window open: without it the peer's
-                    // request can die before this handler fetched it.
                     let deferral = args.GetDeferral().ok();
                     let Some(request) = (match args.GetRequestAsync() {
                         Ok(operation) => request_now!(operation),
                         Err(_) => None,
                     }) else {
-                        // No request means nothing to answer through; closing the deferral
-                        // ends our window so the stack's own error path resolves the peer.
                         if let Some(deferral) = &deferral {
                             let _ = deferral.Complete();
                         }
@@ -1415,7 +1324,6 @@ mod native {
                                     service.characteristics.get_mut(&write_characteristic_uuid)
                                 })
                         {
-                            // A write replaces the served value; the read responder hands it back.
                             local.value = data.clone();
                         }
                         let _ = shared.requests_tx.send(GattRequest {
@@ -1447,7 +1355,6 @@ mod native {
         })
     }
 
-    /// Stops every provider and the publisher, and clears the advertising claim.
     fn stop_all(shared: &Arc<Mutex<ServerShared>>) {
         let mut shared = lock(shared);
         shared.advertising = false;
@@ -1489,7 +1396,6 @@ mod native {
                     GattServiceProvider::CreateAsync(service_guid).map_err(winrt_err)?,
                     GATT_OP_TIMEOUT
                 )?;
-                // WinRT reports creation failures as a value, not a failed operation.
                 let error = result.Error().map_err(winrt_err)?;
                 if error.0 != 0 {
                     return Err(server_failed().with_status(i64::from(error.0)));
@@ -1621,7 +1527,6 @@ mod native {
                     }
                 }
 
-                // The publisher carries the local name; the providers carry the service UUIDs.
                 if options.local_name.is_some() || !options.service_uuids.is_empty() {
                     let publisher = match BluetoothLEAdvertisementPublisher::new() {
                         Ok(publisher) => publisher,
@@ -1673,8 +1578,6 @@ mod native {
                     lock(&shared).publisher = Some(ActivePublisher { publisher, token });
                 }
 
-                // Providers report Started (or StartedWithoutAllAdvertisementData); the wait is
-                // bounded, and the watch cannot miss a change made after the subscribe.
                 let provider_started = GattServiceProviderAdvertisementStatus::Started.0;
                 let provider_partial =
                     GattServiceProviderAdvertisementStatus::StartedWithoutAllAdvertisementData.0;
@@ -1750,7 +1653,6 @@ mod native {
                 let Some(local) = served.characteristics.get_mut(&characteristic) else {
                     return Err(BluetoothError::new(ErrorKind::CharacteristicNotFound));
                 };
-                // WinRT has no live static-value update; the read responder serves this value.
                 local.value = value;
                 Ok(())
             })
@@ -1788,7 +1690,6 @@ mod native {
                 {
                     return Err(no_subscriber());
                 }
-                // The buffer is scoped: an IBuffer is not Send, so it dies before the await.
                 let operation = {
                     let buffer = bytes_buffer(&data).map_err(winrt_err)?;
                     gatt.NotifyValueAsync(&buffer).map_err(winrt_err)?
@@ -1813,7 +1714,6 @@ mod native {
         }
     }
 
-    /// Puts the advertised name and any extra service UUIDs on the publisher's advertisement.
     fn fill_advertisement(
         publisher: &BluetoothLEAdvertisementPublisher,
         local_name: Option<&str>,
@@ -1890,7 +1790,6 @@ mod tests {
         assert_eq!(device_address(&address_device_id(address)), Some(address));
         assert_eq!(device_address(&DeviceId::new("watch")), None);
         assert_eq!(device_address(&address_device_id(0)), None);
-        // One past the six-byte address range.
         assert_eq!(device_address(&DeviceId::new("281474976710656")), None);
     }
 

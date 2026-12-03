@@ -37,7 +37,6 @@ it("advertise_twice_in_progress", async () => {
 it("advertise_unsupported_on_platform", async () => {
   const fallback = platformServer();
   await expectReject(fallback.advertise({ serviceUuids: [] }), "ERR_BLUETOOTH_UNSUPPORTED");
-  // The failed start freed the wrapper's slot; the refusal repeats, not InProgress.
   await expect(fallback.isAdvertising()).resolves.toBe(false);
   await expectReject(fallback.advertise({ serviceUuids: [] }), "ERR_BLUETOOTH_UNSUPPORTED");
 });
@@ -45,7 +44,6 @@ it("advertise_unsupported_on_platform", async () => {
 it("advertise_failure_coded", async () => {
   memory.failNextServer("startAdvertising", bluetoothError("ERR_BLUETOOTH_ADVERTISE_FAILED"));
   await expectReject(server.advertise({ serviceUuids: [] }), "ERR_BLUETOOTH_ADVERTISE_FAILED");
-  // The failed start freed the slot; a retry runs.
   await expect(server.isAdvertising()).resolves.toBe(false);
   await server.advertise({ serviceUuids: [] });
   await server.stopAdvertising();
@@ -53,9 +51,7 @@ it("advertise_failure_coded", async () => {
 
 it("notify_without_subscriber_fails", async () => {
   await server.addService(mkService());
-  // 2A37 is notify-capable, so the simulated central is subscribed and the notify lands.
   await server.notify(SERVICE_UUID, CHARACTERISTIC_UUID, bytes(1));
-  // A plain read characteristic has no subscriber.
   await server.addService({
     uuid: parseUuid("180f"),
     primary: true,
@@ -88,7 +84,6 @@ it("server_unknown_characteristic", async () => {
   await expectReject(server.setCharacteristicValue(SERVICE_UUID, "2a39", bytes(1)), "ERR_BLUETOOTH_CHARACTERISTIC_NOT_FOUND");
   await expectReject(server.notify("180f", CHARACTERISTIC_UUID, bytes(1)), "ERR_BLUETOOTH_SERVICE_NOT_FOUND");
   await expectReject(server.notify(SERVICE_UUID, "2a39", bytes(1)), "ERR_BLUETOOTH_CHARACTERISTIC_NOT_FOUND");
-  // A successful set lands in capturedValues, mirroring fake.rs.
   await server.setCharacteristicValue(SERVICE_UUID, CHARACTERISTIC_UUID, bytes(1, 2));
   expect(memory.capturedValues()).toEqual([
     { service: parseUuid(SERVICE_UUID), characteristic: parseUuid(CHARACTERISTIC_UUID), value: bytes(1, 2) },

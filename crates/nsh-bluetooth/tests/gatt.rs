@@ -1,6 +1,3 @@
-//! GATT operations over a connected device: discovery guards, lookups, scripted failures,
-//! subscriptions, write types, MTU and descriptors, through the public `Device` API.
-
 use std::{future::Future, sync::Arc, time::Duration};
 
 use nsh_bluetooth::{
@@ -9,7 +6,6 @@ use nsh_bluetooth::{
     Service, Uuid, WriteType,
 };
 
-/// A hang is the bug: every guarded call must resolve within this bound.
 const RESOLVE_BOUND: Duration = Duration::from_secs(5);
 
 async fn resolves<T>(future: impl Future<Output = T>) -> T {
@@ -37,7 +33,7 @@ fn heart_rate_services() -> Vec<Service> {
         characteristics: vec![Characteristic {
             uuid: Uuid::parse("2A37").unwrap(),
             service_uuid: Uuid::parse("180D").unwrap(),
-            properties: CharacteristicProperties::from_bits(0x12), // read | notify
+            properties: CharacteristicProperties::from_bits(0x12),
             descriptors: vec![Descriptor {
                 uuid: Uuid::parse("2902").unwrap(),
                 characteristic_uuid: Uuid::parse("2A37").unwrap(),
@@ -57,7 +53,6 @@ fn heart_rate_descriptor() -> Descriptor {
     heart_rate_characteristic().descriptors.remove(0)
 }
 
-/// A connected watch whose services are not discovered yet.
 async fn connected_watch() -> (Arc<FakeBackend>, Device) {
     let fake = FakeBackend::new();
     let central = Central::new(fake.clone());
@@ -70,7 +65,6 @@ async fn connected_watch() -> (Arc<FakeBackend>, Device) {
     (fake, device)
 }
 
-/// A connected watch with its services discovered.
 async fn discovered_watch() -> (Arc<FakeBackend>, Device) {
     let (fake, device) = connected_watch().await;
     resolves(device.discover_services()).await.unwrap();
@@ -109,7 +103,6 @@ async fn gatt_before_discovery_fails() {
         .unwrap_err();
     assert_eq!(error.code(), "ERR_BLUETOOTH_SERVICES_NOT_DISCOVERED");
 
-    // The sync lookups carry the same guard.
     let error = device.service(Uuid::parse("180D").unwrap()).unwrap_err();
     assert_eq!(error.code(), "ERR_BLUETOOTH_SERVICES_NOT_DISCOVERED");
     let error = device
@@ -130,7 +123,6 @@ async fn unknown_uuids_not_found() {
         .unwrap_err();
     assert_eq!(error.code(), "ERR_BLUETOOTH_CHARACTERISTIC_NOT_FOUND");
 
-    // The whole path exists except the descriptor itself.
     let missing = Descriptor {
         uuid: Uuid::parse("2901").unwrap(),
         characteristic_uuid: Uuid::parse("2A37").unwrap(),
@@ -174,7 +166,6 @@ async fn characteristic_read_write_failures() {
     assert_eq!(error.code(), "ERR_BLUETOOTH_CHARACTERISTIC_WRITE_FAILED");
     assert_eq!(error.status(), Some(4));
 
-    // The failures are one-shot: both operations succeed again.
     assert_eq!(
         resolves(device.read_characteristic(&characteristic))
             .await
@@ -213,7 +204,6 @@ async fn subscribe_unsubscribe_idempotent() {
     let mut first = resolves(device.subscribe_characteristic(&characteristic))
         .await
         .unwrap();
-    // Subscribing again keeps one logical subscription and returns a fresh receiver.
     let mut second = resolves(device.subscribe_characteristic(&characteristic))
         .await
         .unwrap();
@@ -225,7 +215,6 @@ async fn subscribe_unsubscribe_idempotent() {
     resolves(device.unsubscribe_characteristic(&characteristic))
         .await
         .unwrap();
-    // Unsubscribing with nothing subscribed is Ok.
     resolves(device.unsubscribe_characteristic(&characteristic))
         .await
         .unwrap();
@@ -238,7 +227,6 @@ async fn write_without_response_records_type() {
         .characteristic(Uuid::parse("2A37").unwrap())
         .unwrap()
         .clone();
-    // The fake stores the written value; it exposes no write-type capture to assert against.
     resolves(device.write_characteristic(&characteristic, &[7, 77], WriteType::WithoutResponse))
         .await
         .unwrap();
@@ -260,7 +248,6 @@ async fn mtu_change_failure() {
     let error = resolves(device.request_mtu(247)).await.unwrap_err();
     assert_eq!(error.code(), "ERR_BLUETOOTH_MTU_CHANGE_FAILED");
 
-    // The refusal costs nothing: the negotiation answers with the configured MTU.
     fake.set_mtu(222);
     assert_eq!(resolves(device.request_mtu(512)).await.unwrap(), 222);
 }
@@ -299,7 +286,6 @@ async fn descriptor_failures_coded() {
         .unwrap_err();
     assert_eq!(error.code(), "ERR_BLUETOOTH_DESCRIPTOR_WRITE_NOT_ALLOWED");
 
-    // After the scripted refusals, the stored round trip works.
     resolves(device.write_descriptor(&descriptor, &[1, 0]))
         .await
         .unwrap();

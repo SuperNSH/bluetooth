@@ -1,5 +1,3 @@
-//! Every error kind is constructible, carries its exact stable code, and displays its message.
-
 use nsh_bluetooth::{BluetoothError, ErrorKind};
 
 #[test]

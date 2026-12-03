@@ -1,4 +1,3 @@
-/** The codes a Bluetooth rejection carries. Apps match on `code`. */
 export type BluetoothErrorCode =
   | "ERR_BLUETOOTH_UNSUPPORTED"
   | "ERR_BLUETOOTH_UNAUTHORIZED"
@@ -36,7 +35,6 @@ export type BluetoothErrorCode =
   | "ERR_BLUETOOTH_SERVER_FAILED"
   | "ERR_BLUETOOTH_BACKEND";
 
-/** Same wording as the Rust crate's ErrorKind::message strings. */
 const MESSAGES: Record<BluetoothErrorCode, string> = {
   ERR_BLUETOOTH_UNSUPPORTED: "Bluetooth is not usable on this platform. Check `is_supported` first.",
   ERR_BLUETOOTH_UNAUTHORIZED: "Grant the app Bluetooth permission in the system settings and try again.",
@@ -77,7 +75,6 @@ const MESSAGES: Record<BluetoothErrorCode, string> = {
 
 const KNOWN = new Set<string>(Object.keys(MESSAGES));
 
-/** A rejection of the Bluetooth API. `code` is the stable name; `status` is the platform status. */
 export class BluetoothError extends Error {
   readonly code: BluetoothErrorCode;
   readonly status?: number;
@@ -90,13 +87,10 @@ export class BluetoothError extends Error {
   }
 }
 
-/** The error for a known code. */
 export function bluetoothError(code: BluetoothErrorCode): BluetoothError {
   return new BluetoothError(code);
 }
 
-/** Turns whatever the native side or a host threw into a coded `BluetoothError`. A host's
- * rejection carries `ERR_NSH_HOST_ERROR` with the code leading the message; unknowns are backend. */
 export function asBluetoothError(error: unknown): BluetoothError {
   if (error instanceof BluetoothError) return error;
   const raw = (error ?? {}) as { code?: unknown; message?: unknown; status?: unknown };

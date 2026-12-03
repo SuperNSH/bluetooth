@@ -1,6 +1,3 @@
-//! The peripheral role: advertising, notifications and the served GATT db, through the public
-//! `Server` API over the fake and the unsupported server backends.
-
 use std::{future::Future, sync::Arc, time::Duration};
 
 use nsh_bluetooth::{
@@ -8,7 +5,6 @@ use nsh_bluetooth::{
     FakeServerBackend, Server, ServerOp, Service, UnsupportedServer, Uuid,
 };
 
-/// A hang is the bug: every guarded call must resolve within this bound.
 const RESOLVE_BOUND: Duration = Duration::from_secs(5);
 
 async fn resolves<T>(future: impl Future<Output = T>) -> T {
@@ -69,14 +65,12 @@ async fn advertise_twice_in_progress() {
     assert_eq!(error.code(), "ERR_BLUETOOTH_IN_PROGRESS");
 
     resolves(server.stop_advertising()).await.unwrap();
-    // Stopping while not advertising is Ok.
     resolves(server.stop_advertising()).await.unwrap();
     assert!(!server.is_advertising());
 }
 
 #[tokio::test]
 async fn advertise_unsupported_on_platform() {
-    // Every bridge may yet land one; only the absent case carries the code.
     if let Err(error) = Server::platform_server() {
         assert_eq!(error.code(), "ERR_BLUETOOTH_UNSUPPORTED");
     }
@@ -102,7 +96,6 @@ async fn advertise_failure_coded() {
     assert_eq!(error.code(), "ERR_BLUETOOTH_ADVERTISE_FAILED");
     assert_eq!(error.status(), Some(6));
 
-    // The failed start freed the slot: the next advertise runs.
     assert!(!server.is_advertising());
     resolves(server.advertise(AdvertiseOptions::default()))
         .await
@@ -121,8 +114,6 @@ async fn notify_without_subscriber_fails() {
         .await
         .unwrap();
 
-    // The fake's simulated central subscribes only to notify- or indicate-capable
-    // characteristics; a read-only one has no subscriber.
     let error = resolves(server.notify(
         Uuid::parse("180F").unwrap(),
         Uuid::parse("2A19").unwrap(),
@@ -139,7 +130,6 @@ async fn notify_without_subscriber_fails() {
         0
     );
 
-    // The notify-capable characteristic has the subscriber, so the value is delivered.
     resolves(server.notify(
         Uuid::parse("180D").unwrap(),
         Uuid::parse("2A37").unwrap(),
@@ -161,7 +151,6 @@ async fn duplicate_service_fails() {
         .unwrap_err();
     assert_eq!(error.code(), "ERR_BLUETOOTH_SERVER_FAILED");
 
-    // Removing it once makes the uuid servable again.
     resolves(server.remove_service(Uuid::parse("180D").unwrap()))
         .await
         .unwrap();
@@ -187,7 +176,6 @@ async fn server_unknown_characteristic() {
         .unwrap_err();
     assert_eq!(error.code(), "ERR_BLUETOOTH_CHARACTERISTIC_NOT_FOUND");
 
-    // The known handle is accepted and captured.
     resolves(server.set_characteristic_value(service.clone(), measurement.clone(), vec![1, 2]))
         .await
         .unwrap();

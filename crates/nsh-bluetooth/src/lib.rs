@@ -1,12 +1,3 @@
-//! Bluetooth LE for Native Shell apps: a central role to scan, connect and use GATT, and a
-//! peripheral role to advertise and serve, over per-platform bridges.
-//!
-//! Every call resolves exactly once: a value, a [`BluetoothError`] with a stable
-//! `ERR_BLUETOOTH_*` code, or a cancel. Streams are broadcast receivers of capacity 32; a lagged
-//! receiver resynchronises instead of failing. [`Central::platform_central`] and
-//! [`Server::platform_server`] pick the target's bridge, falling back to the shared unsupported
-//! backends. Tests drive [`FakeBackend`] and [`FakeServerBackend`].
-
 mod backend;
 mod central;
 mod error;

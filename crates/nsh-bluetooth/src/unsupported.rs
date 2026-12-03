@@ -1,6 +1,3 @@
-//! Backends for a platform with no bridge: every call, streams included, reports
-//! `ERR_BLUETOOTH_UNSUPPORTED`. Nothing here panics or hangs.
-
 use std::future::ready;
 
 use tokio::sync::broadcast;
@@ -15,7 +12,6 @@ fn unsupported<T>() -> Result<T, BluetoothError> {
     Err(BluetoothError::new(ErrorKind::Unsupported))
 }
 
-/// A central backend with no stack behind it.
 pub struct UnsupportedBackend;
 
 impl CentralBackend for UnsupportedBackend {
@@ -140,7 +136,6 @@ impl CentralBackend for UnsupportedBackend {
     }
 }
 
-/// A server backend with no stack behind it.
 pub struct UnsupportedServer;
 
 impl ServerBackend for UnsupportedServer {

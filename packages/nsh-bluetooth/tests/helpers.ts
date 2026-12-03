@@ -49,7 +49,6 @@ export function mkScan(id: string, serviceUuids: string[] = [SERVICE_UUID], name
   };
 }
 
-/** Awaits the rejection and asserts its exact code (and status when given). */
 export async function expectReject(promise: Promise<unknown>, code: string, status?: number): Promise<void> {
   const error = await promise.then(
     () => {
@@ -63,7 +62,6 @@ export async function expectReject(promise: Promise<unknown>, code: string, stat
   if (status !== undefined) expect(coded.status).toBe(status);
 }
 
-/** Same assertion for the sync lookups, which throw instead of rejecting. */
 export function expectCoded(run: () => unknown, code: string): void {
   try {
     run();
@@ -81,7 +79,6 @@ export interface Collector<T> {
   stop(): Promise<void>;
 }
 
-/** Pumps a stream into `items` until it ends or `stop()` is called. */
 export function collect<T>(stream: AsyncIterable<T>): Collector<T> {
   const items: T[] = [];
   const iterator = stream[Symbol.asyncIterator]();
@@ -100,7 +97,6 @@ export function collect<T>(stream: AsyncIterable<T>): Collector<T> {
       end();
     }
   })();
-  // A mid-stream rejection ends the collector here; the test asserts what it needs itself.
   void pump.catch(() => end());
   const stop = async (): Promise<void> => {
     await iterator.return?.({ value: undefined, done: true });
@@ -109,7 +105,6 @@ export function collect<T>(stream: AsyncIterable<T>): Collector<T> {
   return { items, finished, stop };
 }
 
-/** Lets queued sends walk their microtask chains before the test asserts. */
 export function flush(): Promise<void> {
   return new Promise<void>((resolve) => setTimeout(resolve, 0));
 }

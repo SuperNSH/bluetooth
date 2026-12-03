@@ -20,9 +20,7 @@ beforeEach(() => {
 it("bluetooth_off_reports_powered_off", async () => {
   memory.setAdapterState("poweredOff");
   await expect(central.state()).resolves.toBe("poweredOff");
-  // Off is still a usable stack; only Unsupported clears this.
   await expect(central.isSupported()).resolves.toBe(true);
-  // The fake does not gate scan on the adapter state; the platform bridge's refusal is scripted.
   memory.failNext("startScan", bluetoothError("ERR_BLUETOOTH_POWERED_OFF"));
   await expectReject(central.scan({}), "ERR_BLUETOOTH_POWERED_OFF");
 });
@@ -49,7 +47,6 @@ it("second_scan_fails_in_progress", async () => {
   expect(collector.items.map((result) => result.id)).toEqual([deviceId("dev-1")]);
   await stream.stop();
   await collector.finished;
-  // The gate is claimed synchronously: two racing calls cannot both start.
   const raced = await Promise.allSettled([central.scan({}), central.scan({})]);
   expect(raced.filter((outcome) => outcome.status === "rejected")).toHaveLength(1);
   const winner = raced.find((outcome) => outcome.status === "fulfilled");
@@ -66,7 +63,6 @@ it("a broken-out scan releases the gate", async () => {
     break;
   }
   expect(seen).toEqual(["dev-1"]);
-  // The for-await break is the TS drop: the gate frees and the backend scan stops.
   await flush();
   const second = await central.scan({});
   memory.addScannedDevice(mkScan("dev-2"));
@@ -100,7 +96,6 @@ it("scan_filter_matches_service_and_device", async () => {
 it("scan_start_failed_carries_status", async () => {
   memory.failNext("startScan", new BluetoothError("ERR_BLUETOOTH_SCAN_START_FAILED", 7));
   await expectReject(central.scan({}), "ERR_BLUETOOTH_SCAN_START_FAILED", 7);
-  // The failed start freed the gate; the next scan runs.
   await expect(central.scan({})).resolves.toBeDefined();
   await central.stopScan();
 });
@@ -127,7 +122,6 @@ it("a backend-ended scan releases the gate", async () => {
   const stream = await central.scan({});
   const collector = collect(stream);
   memory.addScannedDevice(mkScan("dev-1"));
-  // The platform ends the scan itself; the stream drains, finishes, and frees the gate.
   await memory.stopScan();
   await collector.finished;
   expect(collector.items.map((result) => result.id)).toEqual([deviceId("dev-1")]);
@@ -145,12 +139,10 @@ it("a stale stream's stop leaves a newer scan alone", async () => {
   await central.stopScan();
   const second = await central.scan({});
   const collector = collect(second);
-  // `first` lost the gate to Central.stopScan; its late stop must not touch the backend.
   await first.stop();
   memory.addScannedDevice(mkScan("dev-1"));
   await flush();
   expect(collector.items.map((result) => result.id)).toEqual([deviceId("dev-1")]);
-  // The newer scan still owns the gate, so a third scan is refused.
   await expectReject(central.scan({}), "ERR_BLUETOOTH_IN_PROGRESS");
   await second.stop();
   await collector.finished;
@@ -160,7 +152,6 @@ it("a stopped scan still delivers its buffered results", async () => {
   const stream = await central.scan({});
   memory.addScannedDevice(mkScan("dev-1"));
   await central.stopScan();
-  // The close ends the stream, but the buffered result drains first, as tokio broadcast does.
   const collector = collect(stream);
   await collector.finished;
   expect(collector.items.map((result) => result.id)).toEqual([deviceId("dev-1")]);

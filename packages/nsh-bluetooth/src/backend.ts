@@ -17,7 +17,6 @@ import type {
   WriteType,
 } from "./types.js";
 
-/** What a `Central` runs on. Every method rejects with `BluetoothError`, never a raw throw. */
 export interface CentralBackend {
   adapterState(): Promise<AdapterState>;
   stateChanges(): AsyncIterable<AdapterState>;
@@ -44,7 +43,6 @@ export interface CentralBackend {
   connectionEvents(): AsyncIterable<ConnectionEvent>;
 }
 
-/** What a `Server` runs on: a platform GATT server bridge, or a memory backend in tests. */
 export interface ServerBackend {
   addService(service: Service): Promise<void>;
   removeService(uuid: Uuid): Promise<void>;
@@ -64,8 +62,6 @@ function unsupportedStream<T>(): AsyncIterable<T> {
   return failingStream<T>(bluetoothError("ERR_BLUETOOTH_UNSUPPORTED"));
 }
 
-/** The seam until the NSH host ships a bridge (docs/decisions.md #3): every call answers
- * `ERR_BLUETOOTH_UNSUPPORTED`, and nothing hangs. */
 export const unsupportedBackend: CentralBackend & ServerBackend = {
   adapterState: unsupported,
   stateChanges: () => unsupportedStream<AdapterState>(),

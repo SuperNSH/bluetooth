@@ -1,15 +1,9 @@
-//! Linux bridge: BlueZ over D-Bus through bluer. The pure mapping helpers compile and test on
-//! every host; the native implementation is Linux-only and backs both selectors below.
-
 use std::sync::Arc;
 
 use crate::backend::{AdapterState, CentralBackend, CharacteristicProperties, ServerBackend};
 use crate::error::ErrorKind;
 
-/// Maps a BlueZ error name (with or without the `org.bluez.Error.` prefix, and in the
-/// `bluer::ErrorKind` variant-name form) to its specific kind, or `None` when the caller's
-/// context-specific fallback fits better.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // test-only off-target; the backend uses it on Linux
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn bluez_error_to_kind(name: &str) -> Option<ErrorKind> {
     let name = name.strip_prefix("org.bluez.Error.").unwrap_or(name);
     match name {
@@ -35,8 +29,7 @@ fn bluez_error_to_kind(name: &str) -> Option<ErrorKind> {
     }
 }
 
-/// BlueZ models adapter state as one powered bit; off means `PoweredOff`.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // test-only off-target; the backend uses it on Linux
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn bluez_powered_to_adapter_state(powered: bool) -> AdapterState {
     if powered {
         AdapterState::On
@@ -45,9 +38,7 @@ fn bluez_powered_to_adapter_state(powered: bool) -> AdapterState {
     }
 }
 
-/// Builds the property bit set from BlueZ's characteristic flag names, in the same spelling the
-/// D-Bus `Flags` property uses. Unknown names are ignored.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // test-only off-target; the backend uses it on Linux
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn bluez_flags_to_properties(flags: &[(&str, bool)]) -> CharacteristicProperties {
     let mut bits = 0u16;
     for (name, set) in flags {
@@ -71,9 +62,7 @@ fn bluez_flags_to_properties(flags: &[(&str, bool)]) -> CharacteristicProperties
     CharacteristicProperties::from_bits(bits)
 }
 
-/// Flattens manufacturer data entries into one blob: entries sorted by manufacturer id, each as
-/// the id in little-endian order followed by its payload.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // test-only off-target; the backend uses it on Linux
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn manufacturer_data_to_bytes(entries: &[(u16, Vec<u8>)]) -> Option<Vec<u8>> {
     if entries.is_empty() {
         return None;
@@ -88,13 +77,11 @@ fn manufacturer_data_to_bytes(entries: &[(u16, Vec<u8>)]) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-/// BlueZ reports signal strengths as `i16`; our values carry them as `i8`.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // test-only off-target; the backend uses it on Linux
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn clamp_dbm(value: i16) -> i8 {
     value.clamp(-128, 127) as i8
 }
 
-/// The platform's central backend, if this platform has one and it is implemented.
 pub fn central_backend() -> Option<Arc<dyn CentralBackend>> {
     #[cfg(not(target_os = "linux"))]
     {
@@ -106,7 +93,6 @@ pub fn central_backend() -> Option<Arc<dyn CentralBackend>> {
     }
 }
 
-/// The platform's server (peripheral role) backend, if this platform has one and it is implemented.
 pub fn server_backend() -> Option<Arc<dyn ServerBackend>> {
     #[cfg(not(target_os = "linux"))]
     {
@@ -165,28 +151,20 @@ mod native {
     };
     use crate::error::{BluetoothError, ErrorKind};
 
-    /// bluer races D-Bus replies against an internal 120 s timeout; a shorter deadline here keeps
-    /// every backend call resolving well before that.
     const OP_TIMEOUT: Duration = Duration::from_secs(30);
     const NOTIFY_POLL_INTERVAL: Duration = Duration::from_millis(500);
-    /// The crate-wide stream capacity; a lagged receiver resynchronises instead of failing.
     const CHANNEL_CAPACITY: usize = 32;
 
-    /// Served characteristic values, shared between the GATT callbacks and the app-facing calls.
     type ValueMap = Arc<Mutex<HashMap<(Uuid, Uuid), Vec<u8>>>>;
-    /// One notification slot per served characteristic; `None` means no central subscribes.
     type NotifierEntry = Arc<AsyncMutex<Option<CharacteristicNotifier>>>;
 
     fn error_name(error: &BluezError) -> String {
         match &error.kind {
-            // Raw D-Bus names keep their prefix; parsed kinds carry the BlueZ name as the variant.
             BluezErrorKind::Internal(InternalErrorKind::DBus(name)) => name.clone(),
             kind => format!("{kind:?}"),
         }
     }
 
-    /// Converts a bluer failure into a coded error: a specific kind when the name maps, otherwise
-    /// the operation's `fallback`.
     fn bluez<T>(result: Result<T, BluezError>, fallback: ErrorKind) -> Result<T, BluetoothError> {
         match result {
             Ok(value) => Ok(value),
@@ -197,7 +175,6 @@ mod native {
         }
     }
 
-    /// Puts one deadline under every operation so a stalled daemon resolves as `Timeout`.
     async fn raced<T, F>(future: F) -> Result<T, BluetoothError>
     where
         F: Future<Output = Result<T, BluetoothError>>,
@@ -218,8 +195,6 @@ mod native {
             .map_err(|_| BluetoothError::new(ErrorKind::InvalidIdentifiers))
     }
 
-    /// Resolves the default adapter once and caches it: no session or adapter means there is no
-    /// usable stack on this machine, which the crate reports as `Unsupported`.
     async fn default_adapter(cell: &OnceCell<Adapter>) -> Result<Adapter, BluetoothError> {
         cell.get_or_try_init(|| async {
             let session = Session::new()
@@ -237,7 +212,6 @@ mod native {
         .cloned()
     }
 
-    /// Spawns `task` unless a live one already pumps the same channel.
     fn ensure_task(slot: &Mutex<Option<JoinHandle<()>>>, task: impl FnOnce() -> JoinHandle<()>) {
         let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
         let running = match guard.as_ref() {
@@ -256,8 +230,6 @@ mod native {
         descriptors: HashMap<(Uuid, Uuid), RemoteDescriptor>,
     }
 
-    /// Walks a connected device's resolved GATT tree into the crate's value types and a handle
-    /// cache for later operations.
     async fn walk_services(
         device: &bluer::Device,
         fallback: ErrorKind,
@@ -328,8 +300,6 @@ mod native {
         Ok(out)
     }
 
-    /// Reads one device's advertisement-facing properties into a scan result; `None` for a device
-    /// BlueZ knows but no longer sees (it reports no RSSI then).
     async fn scan_snapshot(device: &bluer::Device) -> Result<Option<ScanResult>, BluezError> {
         let Some(rssi) = device.rssi().await? else {
             return Ok(None);
@@ -361,7 +331,6 @@ mod native {
         }))
     }
 
-    /// Forwards one device's connected-state changes into `events`.
     fn watch_device(
         adapter: &Adapter,
         address: Address,
@@ -373,7 +342,6 @@ mod native {
             let Ok(changes) = device.events().await else {
                 return;
             };
-            // bluer does not promise Unpin streams; pinning keeps StreamExt usable.
             let mut changes = Box::pin(changes);
             while let Some(change) = changes.next().await {
                 if let DeviceEvent::PropertyChanged(DeviceProperty::Connected(connected)) = change {
@@ -450,8 +418,6 @@ mod native {
                 .map_err(|_| BluetoothError::new(ErrorKind::InvalidIdentifiers))
         }
 
-        /// Finds the remote handle for a discovered characteristic, walking the device's tree when
-        /// the cache holds nothing yet.
         async fn remote_characteristic(
             &self,
             id: &DeviceId,
@@ -538,7 +504,6 @@ mod native {
                         let Ok(events) = adapter.events().await else {
                             return;
                         };
-                        // bluer does not promise Unpin streams; pinning keeps StreamExt usable.
                         let mut events = Box::pin(events);
                         while let Some(event) = events.next().await {
                             if let AdapterEvent::PropertyChanged(AdapterProperty::Powered(
@@ -584,7 +549,6 @@ mod native {
                 let (results, receiver) = broadcast::channel(CHANNEL_CAPACITY);
                 let scan_adapter = adapter.clone();
                 let task = tokio::spawn(async move {
-                    // bluer does not promise Unpin streams; pinning keeps StreamExt usable.
                     let mut discovery = Box::pin(discovery);
                     while let Some(event) = discovery.next().await {
                         if results.receiver_count() == 0 {
@@ -596,7 +560,6 @@ mod native {
                         let Ok(device) = scan_adapter.device(address) else {
                             continue;
                         };
-                        // One deadline per snapshot so a stuck reply cannot stall the scan.
                         let snapshot = match timeout(OP_TIMEOUT, scan_snapshot(&device)).await {
                             Ok(Ok(Some(result))) => result,
                             _ => continue,
@@ -612,7 +575,6 @@ mod native {
         }
 
         fn stop_scan(&self) -> BackendFuture<'_, Result<(), BluetoothError>> {
-            // Aborting the task drops bluer's discovery stream, which stops discovery for us.
             if let Some(run) = Self::lock_map(&self.scan).take() {
                 run.task.abort();
             }
@@ -687,7 +649,6 @@ mod native {
                 let device = self.device_for(&id).await?;
                 match bluez(device.rssi().await, ErrorKind::Backend)? {
                     Some(rssi) => Ok(clamp_dbm(rssi)),
-                    // No RSSI means BlueZ knows the device but no longer sees it.
                     None => Err(BluetoothError::new(ErrorKind::Disconnected)),
                 }
             }))
@@ -700,8 +661,6 @@ mod native {
         ) -> BackendFuture<'_, Result<u16, BluetoothError>> {
             let id = id.clone();
             Box::pin(raced(async move {
-                // BlueZ exchanges the ATT MTU during connect and exposes no request call; the
-                // asked-for value is advisory and the effective one is read from a characteristic.
                 let device = self.device_for(&id).await?;
                 let services = device
                     .services()
@@ -801,7 +760,6 @@ mod native {
                 let notified = characteristic.clone();
                 let sender = values.clone();
                 let task = tokio::spawn(async move {
-                    // bluer does not promise Unpin streams; pinning keeps StreamExt usable.
                     let mut changes = Box::pin(changes);
                     while let Some(value) = changes.next().await {
                         if sender.receiver_count() == 0 {
@@ -823,7 +781,6 @@ mod native {
             id: &DeviceId,
             characteristic: &Characteristic,
         ) -> BackendFuture<'_, Result<(), BluetoothError>> {
-            // Aborting the task drops bluer's notify stream, which sends StopNotify for us.
             let key = (id.as_str().to_owned(), characteristic.uuid.clone());
             if let Some(subscription) = Self::lock_map(&self.subscriptions).remove(&key) {
                 subscription.task.abort();
@@ -868,7 +825,6 @@ mod native {
                         let Ok(events) = adapter.events().await else {
                             return;
                         };
-                        // bluer does not promise Unpin streams; pinning keeps StreamExt usable.
                         let mut adapter_events = Box::pin(events);
                         let (device_tx, mut device_rx) = mpsc::unbounded_channel();
                         let mut watchers: HashMap<Address, JoinHandle<()>> = HashMap::new();
@@ -918,9 +874,6 @@ mod native {
         }
     }
 
-    /// Builds the bluer-side definition of one served characteristic: reads and writes come from
-    /// and land in `values`, each request surfaces on `requests`, and notifications reach the
-    /// subscribers through `notifier`.
     fn local_characteristic(
         service_uuid: Uuid,
         characteristic: &Characteristic,
@@ -940,7 +893,6 @@ mod native {
                 CharacteristicRead {
                     read: true,
                     fun: Box::new(move |request| {
-                        // bluer calls this per request (`Fn`), so each future gets its own copies.
                         let (requests, values) = (requests.clone(), Arc::clone(&values));
                         let (service_uuid, characteristic_uuid) =
                             (service_uuid.clone(), characteristic_uuid.clone());
@@ -1026,36 +978,31 @@ mod native {
                 properties.contains(CharacteristicProperties::NOTIFY)
                     || properties.contains(CharacteristicProperties::INDICATE)
             })
-            .map(|entry| {
-                CharacteristicNotify {
-                    notify: properties.contains(CharacteristicProperties::NOTIFY),
-                    indicate: properties.contains(CharacteristicProperties::INDICATE)
-                        && !properties.contains(CharacteristicProperties::NOTIFY),
-                    method: CharacteristicNotifyMethod::Fun(Box::new(move |session| {
-                        let entry = Arc::clone(&entry);
-                        Box::pin(async move {
-                            *entry.lock().await = Some(session);
-                            // bluer replies to StartNotify only after this future finishes, so the
-                            // watch loop runs detached; it polls because the notifier must stay in
-                            // the slot for the app's notify calls.
-                            tokio::spawn(async move {
-                                loop {
-                                    sleep(NOTIFY_POLL_INTERVAL).await;
-                                    let mut slot = entry.lock().await;
-                                    let stopped = match slot.as_ref() {
-                                        Some(notifier) => notifier.is_stopped(),
-                                        None => true,
-                                    };
-                                    if stopped {
-                                        *slot = None;
-                                        break;
-                                    }
+            .map(|entry| CharacteristicNotify {
+                notify: properties.contains(CharacteristicProperties::NOTIFY),
+                indicate: properties.contains(CharacteristicProperties::INDICATE)
+                    && !properties.contains(CharacteristicProperties::NOTIFY),
+                method: CharacteristicNotifyMethod::Fun(Box::new(move |session| {
+                    let entry = Arc::clone(&entry);
+                    Box::pin(async move {
+                        *entry.lock().await = Some(session);
+                        tokio::spawn(async move {
+                            loop {
+                                sleep(NOTIFY_POLL_INTERVAL).await;
+                                let mut slot = entry.lock().await;
+                                let stopped = match slot.as_ref() {
+                                    Some(notifier) => notifier.is_stopped(),
+                                    None => true,
+                                };
+                                if stopped {
+                                    *slot = None;
+                                    break;
                                 }
-                            });
-                        })
-                    })),
-                    ..CharacteristicNotify::default()
-                }
+                            }
+                        });
+                    })
+                })),
+                ..CharacteristicNotify::default()
             });
 
         Ok(LocalCharacteristic {
@@ -1068,7 +1015,6 @@ mod native {
     }
 
     struct ServedService {
-        // Dropping the application handle makes bluer unregister the service asynchronously.
         application: ApplicationHandle,
         characteristics: Vec<Uuid>,
     }
@@ -1159,7 +1105,6 @@ mod native {
                     adapter.serve_gatt_application(application).await,
                     ErrorKind::ServerFailed,
                 )?;
-                // Registration succeeded; publish the bookkeeping the callbacks rely on.
                 Self::lock_map(&self.served).insert(
                     service.uuid.clone(),
                     ServedService {
@@ -1193,7 +1138,6 @@ mod native {
                     notifiers.remove(&(uuid.clone(), characteristic.clone()));
                 }
                 drop(notifiers);
-                // Dropping the handle unregisters the application asynchronously.
                 drop(served.application);
             }
             Box::pin(ready(Ok(())))
@@ -1228,7 +1172,6 @@ mod native {
         }
 
         fn stop_advertising(&self) -> BackendFuture<'_, Result<(), BluetoothError>> {
-            // Dropping the handle makes bluer unregister the advertisement asynchronously.
             drop(Self::lock_map(&self.advertising).take());
             Box::pin(ready(Ok(())))
         }
@@ -1267,7 +1210,6 @@ mod native {
         ) -> BackendFuture<'_, Result<(), BluetoothError>> {
             let data = data.to_vec();
             Box::pin(raced(async move {
-                // Scoped so the std guard is gone before the await below; the future must be Send.
                 {
                     let served = Self::lock_map(&self.served);
                     match served.get(&service) {
@@ -1426,7 +1368,6 @@ mod tests {
             manufacturer_data_to_bytes(&[(0x004C, vec![1, 2])]),
             Some(vec![0x4C, 0x00, 1, 2])
         );
-        // Entries sort by manufacturer id so the blob is deterministic.
         let flat = manufacturer_data_to_bytes(&[(2, vec![9]), (1, vec![7, 8])]).unwrap();
         assert_eq!(flat, vec![1, 0, 7, 8, 2, 0, 9]);
     }

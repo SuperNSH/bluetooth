@@ -1,6 +1,3 @@
-//! `Central` and `Device`: the calls an app makes, with one scan at a time, connect retries, and
-//! the GATT guards on top of a backend.
-
 use std::{
     collections::HashMap,
     sync::{
@@ -18,14 +15,9 @@ use crate::backend::{
 };
 use crate::error::{BluetoothError, ErrorKind};
 
-/// What a connect may do: give up after `timeout`, and retry an Android status 133 up to
-/// `max_attempts` total tries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConnectOptions {
-    /// The deadline for the whole connect, retries included; `None` waits for the platform.
     pub timeout: Option<Duration>,
-    /// How many tries the connect gets; a `ConnectFailed` with status 133 is retried, other
-    /// failures return at once. Values below 1 count as 1.
     pub max_attempts: u8,
 }
 
@@ -38,8 +30,6 @@ impl Default for ConnectOptions {
     }
 }
 
-/// One scan per `Central`. `active` names the generation that owns the gate, so an old stream's
-/// drop cannot end a newer scan; `owed_stops` counts backend stops a dropped stream still owes.
 #[derive(Default)]
 struct ScanGate {
     next: u64,
@@ -47,7 +37,6 @@ struct ScanGate {
     owed_stops: u32,
 }
 
-/// The cancel signals of the connects waiting on one device, keyed by registration.
 type CancelMap = HashMap<DeviceId, Vec<(u64, oneshot::Sender<()>)>>;
 
 struct CentralShared {
@@ -63,7 +52,6 @@ impl CentralShared {
         self.scan.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Releases the scan gate when `generation` still owns it.
     fn end_scan(&self, generation: u64) {
         let mut gate = self.gate();
         if gate.active == Some(generation) {
@@ -71,8 +59,6 @@ impl CentralShared {
         }
     }
 
-    /// Releases the gate and records the backend stop `generation` still owes; the next scan
-    /// pays it, so the gate is only ever free with the backend stopped or the stop pending here.
     fn owe_scan_stop(&self, generation: u64) {
         let mut gate = self.gate();
         if gate.active == Some(generation) {
@@ -82,23 +68,16 @@ impl CentralShared {
     }
 }
 
-/// The services one device handle discovered. Shared by every handle for the same device, so
-/// two `device` calls see one cache.
 struct DeviceState {
     services: std::sync::OnceLock<Vec<Service>>,
 }
 
-/// The central role: scan, connect, and GATT operations over a backend.
-///
-/// Clones share one scan gate and one per-device state. [`Central::platform_central`] returns the
-/// target's backend, with the shared fallback for platforms without one.
 #[derive(Clone)]
 pub struct Central {
     shared: Arc<CentralShared>,
 }
 
 impl Central {
-    /// A central over `backend`. Tests and fakes use this.
     pub fn new(backend: Arc<dyn CentralBackend>) -> Self {
         Self {
             shared: Arc::new(CentralShared {
@@ -111,14 +90,10 @@ impl Central {
         }
     }
 
-    /// The target's central. On a platform without a bridge this carries an
-    /// [`crate::UnsupportedBackend`], which reports `ERR_BLUETOOTH_UNSUPPORTED`.
     pub fn platform_central() -> Self {
         Self::new(crate::platform::central_backend())
     }
 
-    /// Whether the platform has a usable Bluetooth stack: false when the backend reports no
-    /// support, true even when a query fails for another reason.
     pub async fn is_supported(&self) -> bool {
         match self.shared.backend.adapter_state().await {
             Ok(AdapterState::Unsupported) => false,
@@ -127,20 +102,14 @@ impl Central {
         }
     }
 
-    /// The adapter's state now.
     pub async fn state(&self) -> Result<AdapterState, BluetoothError> {
         self.shared.backend.adapter_state().await
     }
 
-    /// Later adapter states, from the next change on.
     pub async fn state_changes(&self) -> Result<broadcast::Receiver<AdapterState>, BluetoothError> {
         self.shared.backend.state_changes().await
     }
 
-    /// Starts a scan. One scan runs per `Central` at a time; a second gets
-    /// `ERR_BLUETOOTH_IN_PROGRESS`. Stopping the returned stream, or dropping it, ends the scan;
-    /// a dropped stream's backend stop is paid here, before the new scan starts. Dropping the
-    /// call itself frees the claim, so an abandoned start cannot wedge the gate.
     pub async fn scan(&self, filter: ScanFilter) -> Result<ScanStream, BluetoothError> {
         let generation = {
             let mut gate = self.shared.gate();
@@ -157,7 +126,6 @@ impl Central {
             generation,
             armed: true,
         };
-        // Pay stop-first, count after: an abandoned start never erases an unpaid debt.
         while self.shared.gate().owed_stops > 0 {
             let _ = self.shared.backend.stop_scan().await;
             self.shared.gate().owed_stops -= 1;
@@ -172,7 +140,6 @@ impl Central {
                     done: false,
                 })
             }
-            // The backend refused the start; release the gate without owing a stop.
             Err(error) => {
                 claim.disarm();
                 self.shared.end_scan(generation);
@@ -181,7 +148,6 @@ impl Central {
         }
     }
 
-    /// The devices the system already knows, filtered by `service_uuids` when not empty.
     pub async fn system_devices(
         &self,
         service_uuids: &[Uuid],
@@ -189,7 +155,6 @@ impl Central {
         self.shared.backend.system_devices(service_uuids).await
     }
 
-    /// A handle for the device. Handles for one id share their discovery cache.
     pub fn device(&self, id: &DeviceId) -> Device {
         let state = {
             let mut devices = self
@@ -213,7 +178,6 @@ impl Central {
         }
     }
 
-    /// Connection events for the devices this central uses, from the next one on.
     pub async fn connection_events(
         &self,
     ) -> Result<broadcast::Receiver<ConnectionEvent>, BluetoothError> {
@@ -221,9 +185,6 @@ impl Central {
     }
 }
 
-/// The results of one scan. `recv` yields each result once the filter passed; after `stop`, or
-/// once the platform ends the scan, it yields `None`. A lagged receiver resynchronises instead of
-/// failing.
 pub struct ScanStream {
     shared: Arc<CentralShared>,
     receiver: broadcast::Receiver<ScanResult>,
@@ -241,7 +202,6 @@ impl std::fmt::Debug for ScanStream {
 }
 
 impl ScanStream {
-    /// The next scan result, or `None` once the scan is over.
     pub async fn recv(&mut self) -> Option<ScanResult> {
         if self.done {
             return None;
@@ -251,8 +211,6 @@ impl ScanStream {
                 Ok(result) => return Some(result),
                 Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(broadcast::error::RecvError::Closed) => {
-                    // The platform ended the scan; free the gate and owe the stop, or every
-                    // later scan on this Central would meet InProgress forever.
                     self.done = true;
                     self.shared.owe_scan_stop(self.generation);
                     return None;
@@ -261,9 +219,6 @@ impl ScanStream {
         }
     }
 
-    /// Ends the scan: the backend stop completes before the gate is released, so a scan started
-    /// right after never meets a backend that is still scanning. A failed stop still frees the
-    /// gate; its error is swallowed. Later `recv` calls return `None`.
     pub async fn stop(&mut self) {
         if self.done {
             return;
@@ -279,14 +234,11 @@ impl Drop for ScanStream {
         if self.done {
             return;
         }
-        // Drop cannot await; the next Central::scan pays the owed stop before it starts.
         self.done = true;
         self.shared.owe_scan_stop(self.generation);
     }
 }
 
-/// Releases the scan claim when a start is abandoned — dropped or failed — before a stream
-/// exists to stop.
 struct ScanClaim {
     shared: Arc<CentralShared>,
     generation: u64,
@@ -294,7 +246,6 @@ struct ScanClaim {
 }
 
 impl ScanClaim {
-    /// Hands the claim to the constructed stream; its stop and drop own the gate from here.
     fn disarm(&mut self) {
         self.armed = false;
     }
@@ -303,14 +254,11 @@ impl ScanClaim {
 impl Drop for ScanClaim {
     fn drop(&mut self) {
         if self.armed {
-            // An abandoned start may have reached the backend; the next scan pays a defensive
-            // stop, which backends answer with Ok when no scan runs.
             self.shared.owe_scan_stop(self.generation);
         }
     }
 }
 
-/// Removes its own registration from the cancel map when the connect ends, however it ends.
 struct CancelSlot {
     shared: Arc<CentralShared>,
     id: DeviceId,
@@ -351,7 +299,6 @@ impl Drop for CancelSlot {
     }
 }
 
-/// A connected device: the connection, its services, and the GATT operations on them.
 #[derive(Clone)]
 pub struct Device {
     shared: Arc<CentralShared>,
@@ -360,16 +307,10 @@ pub struct Device {
 }
 
 impl Device {
-    /// The device's platform id.
     pub fn id(&self) -> &DeviceId {
         &self.id
     }
 
-    /// Connects the device.
-    ///
-    /// A `ConnectFailed` carrying status 133 is retried until `max_attempts` tries are spent;
-    /// every other failure returns at once. `timeout`, when set, races the whole connect. A
-    /// `cancel_connect` resolves the call with `ERR_BLUETOOTH_CANCELLED`.
     pub async fn connect(&self, options: ConnectOptions) -> Result<(), BluetoothError> {
         if options.timeout == Some(Duration::ZERO) {
             return Err(BluetoothError::new(ErrorKind::Timeout));
@@ -414,8 +355,6 @@ impl Device {
         }
     }
 
-    /// Cancels a pending connect of this device; it resolves with `ERR_BLUETOOTH_CANCELLED`.
-    /// With nothing pending, this is still `Ok`.
     pub fn cancel_connect(&self) -> Result<(), BluetoothError> {
         let mut connects = self
             .shared
@@ -430,28 +369,22 @@ impl Device {
         Ok(())
     }
 
-    /// Disconnects the device. Ok when the device is already disconnected.
     pub async fn disconnect(&self) -> Result<(), BluetoothError> {
         self.shared.backend.disconnect(&self.id).await
     }
 
-    /// Whether the device is connected.
     pub async fn is_connected(&self) -> Result<bool, BluetoothError> {
         self.shared.backend.is_connected(&self.id).await
     }
 
-    /// The device's current signal strength.
     pub async fn read_rssi(&self) -> Result<i8, BluetoothError> {
         self.shared.backend.read_rssi(&self.id).await
     }
 
-    /// Asks for a larger MTU and returns the negotiated value.
     pub async fn request_mtu(&self, mtu: u16) -> Result<u16, BluetoothError> {
         self.shared.backend.request_mtu(&self.id, mtu).await
     }
 
-    /// Discovers the device's services and caches them; a second call returns the cache without
-    /// touching the backend.
     pub async fn discover_services(&self) -> Result<Vec<Service>, BluetoothError> {
         if let Some(services) = self.state.services.get() {
             return Ok(services.clone());
@@ -461,7 +394,6 @@ impl Device {
         Ok(services)
     }
 
-    /// The discovered services. Empty before `discover_services`; never an error.
     pub fn services(&self) -> &[Service] {
         self.state
             .services
@@ -469,7 +401,6 @@ impl Device {
             .map_or(&[], |services| services.as_slice())
     }
 
-    /// The discovered service with this UUID.
     pub fn service(&self, uuid: Uuid) -> Result<&Service, BluetoothError> {
         let services = self.discovered()?;
         services
@@ -478,7 +409,6 @@ impl Device {
             .ok_or_else(|| BluetoothError::new(ErrorKind::ServiceNotFound))
     }
 
-    /// The discovered characteristic with this UUID, across all services.
     pub fn characteristic(&self, uuid: Uuid) -> Result<&Characteristic, BluetoothError> {
         let services = self.discovered()?;
         services
@@ -496,7 +426,6 @@ impl Device {
             .ok_or_else(|| BluetoothError::new(ErrorKind::ServicesNotDiscovered))
     }
 
-    /// A discovered service-characteristic pair, or the code for what is missing.
     fn known_characteristic(
         &self,
         service_uuid: &Uuid,
@@ -516,7 +445,6 @@ impl Device {
         }
     }
 
-    /// A discovered descriptor, or the code for what is missing.
     fn known_descriptor(&self, descriptor: &Descriptor) -> Result<(), BluetoothError> {
         let known = self.discovered()?.iter().any(|service| {
             service.uuid == descriptor.service_uuid
@@ -535,7 +463,6 @@ impl Device {
         }
     }
 
-    /// A GATT op needs a device that is still connected; a dropped one reports `Disconnected`.
     async fn require_connected(&self) -> Result<(), BluetoothError> {
         match self.shared.backend.is_connected(&self.id).await {
             Ok(true) => Ok(()),
@@ -544,7 +471,6 @@ impl Device {
         }
     }
 
-    /// Reads the characteristic's value.
     pub async fn read_characteristic(
         &self,
         characteristic: &Characteristic,
@@ -557,7 +483,6 @@ impl Device {
             .await
     }
 
-    /// Writes the characteristic's value.
     pub async fn write_characteristic(
         &self,
         characteristic: &Characteristic,
@@ -572,8 +497,6 @@ impl Device {
             .await
     }
 
-    /// Subscribes to the characteristic's values and returns the stream. Subscribing again keeps
-    /// one logical subscription and returns a fresh receiver.
     pub async fn subscribe_characteristic(
         &self,
         characteristic: &Characteristic,
@@ -586,7 +509,6 @@ impl Device {
             .await
     }
 
-    /// Unsubscribes from the characteristic. Ok when not subscribed.
     pub async fn unsubscribe_characteristic(
         &self,
         characteristic: &Characteristic,
@@ -599,7 +521,6 @@ impl Device {
             .await
     }
 
-    /// Reads the descriptor's value.
     pub async fn read_descriptor(
         &self,
         descriptor: &Descriptor,
@@ -612,7 +533,6 @@ impl Device {
             .await
     }
 
-    /// Writes the descriptor's value.
     pub async fn write_descriptor(
         &self,
         descriptor: &Descriptor,
@@ -665,7 +585,6 @@ mod tests {
         }]
     }
 
-    /// A connected device with its services discovered, over the fake.
     async fn connected_device() -> (Arc<FakeBackend>, Central, Device) {
         let fake = FakeBackend::new();
         let central = Central::new(fake.clone());
@@ -691,7 +610,6 @@ mod tests {
     #[tokio::test]
     async fn platform_central_resolves_state_exactly_once() {
         let central = Central::platform_central();
-        // Any platform, bridged or not: the call resolves instead of hanging.
         let _ = central.state().await;
     }
 
@@ -716,7 +634,6 @@ mod tests {
         assert_eq!(stream.recv().await.unwrap().id, DeviceId::new("watch"));
         stream.stop().await;
         assert_eq!(stream.recv().await, None);
-        // The gate is free again, and the fake's scan stopped before it was released.
         let mut second = central.scan(ScanFilter::default()).await.unwrap();
         fake.add_scanned_device(watch_result("ring"));
         assert_eq!(second.recv().await.unwrap().id, DeviceId::new("ring"));
@@ -729,7 +646,6 @@ mod tests {
         {
             let _stream = central.scan(ScanFilter::default()).await.unwrap();
         }
-        // The next scan pays the stop the drop owed, in line, before it starts.
         assert!(central.scan(ScanFilter::default()).await.is_ok());
     }
 
@@ -743,7 +659,6 @@ mod tests {
             result.rssi = Some(-40 - (index as i8));
             fake.add_scanned_device(result);
         }
-        // The receiver lagged past the 32-slot buffer; it still delivers newer results.
         assert!(stream.recv().await.is_some());
         stream.stop().await;
         assert_eq!(stream.recv().await, None);
@@ -767,7 +682,6 @@ mod tests {
         let fake = FakeBackend::new();
         let central = Central::new(fake.clone());
         let mut stream = central.scan(ScanFilter::default()).await.unwrap();
-        // The platform ends the scan itself: its sender drops and the stream's channel closes.
         fake.stop_scan().await.unwrap();
         assert_eq!(stream.recv().await, None);
         assert!(
@@ -781,7 +695,6 @@ mod tests {
         let central = Central::new(Arc::new(PendingBackend));
         {
             let mut call = std::pin::pin!(central.scan(ScanFilter::default()));
-            // The gate is claimed, the backend never answers, and the call is abandoned.
             let _ = tokio::time::timeout(Duration::from_millis(25), call.as_mut()).await;
         }
         match tokio::time::timeout(
@@ -790,7 +703,6 @@ mod tests {
         )
         .await
         {
-            // Still starting: the second call passed the gate and waits on the backend.
             Err(_still_starting) => {}
             Ok(Ok(_)) => {}
             Ok(Err(error)) => {
@@ -842,7 +754,6 @@ mod tests {
         assert_eq!(error.code(), "ERR_BLUETOOTH_CONNECT_FAILED");
         assert_eq!(error.status(), Some(133));
 
-        // Another failure is not retried at all.
         fake.fail_next(
             FakeOp::Connect,
             BluetoothError::new(ErrorKind::DeviceNotFound),
@@ -857,8 +768,6 @@ mod tests {
         assert_eq!(error.code(), "ERR_BLUETOOTH_DEVICE_NOT_FOUND");
     }
 
-    /// A backend whose connect and scan start never resolve, to race the timeout, the cancel
-    /// and the dropped start against.
     struct PendingBackend;
 
     impl crate::backend::CentralBackend for PendingBackend {
@@ -1008,7 +917,6 @@ mod tests {
         pending_device.cancel_connect().unwrap();
         let error = task.await.unwrap().unwrap_err();
         assert_eq!(error.code(), "ERR_BLUETOOTH_CANCELLED");
-        // With nothing pending, the cancel is still Ok.
         pending_device.cancel_connect().unwrap();
     }
 
@@ -1062,7 +970,6 @@ mod tests {
     async fn discovery_is_cached_across_calls_and_handles() {
         let (fake, central, device) = connected_device().await;
         let again = central.device(&DeviceId::new("watch"));
-        // The cache answers even with discovery scripted to fail.
         fake.fail_next(
             FakeOp::DiscoverServices,
             BluetoothError::new(ErrorKind::Backend),

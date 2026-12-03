@@ -1,7 +1,3 @@
-//! Deterministic in-memory backends: the central and server roles with scripted one-shot
-//! failures, an in-memory GATT db, and injectable events. Tests drive these; so can an app that
-//! runs without hardware.
-
 use std::{
     collections::{HashMap, VecDeque},
     future::ready,
@@ -17,79 +13,44 @@ use crate::backend::{
 };
 use crate::error::{BluetoothError, ErrorKind};
 
-/// Every stream the fakes hand out has this capacity, matching the platform streams.
 const CHANNEL_CAPACITY: usize = 32;
-/// The MTU `request_mtu` reports until `set_mtu` changes it.
 const DEFAULT_MTU: u16 = 185;
-/// The RSSI a device reports when it was registered without one.
 const DEFAULT_RSSI: i8 = -60;
 
-/// The central-role call a one-shot failure is armed for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FakeOp {
-    /// `adapter_state`.
     AdapterState,
-    /// `state_changes`.
     StateChanges,
-    /// `start_scan`.
     StartScan,
-    /// `stop_scan`.
     StopScan,
-    /// `system_devices`.
     SystemDevices,
-    /// `connect`.
     Connect,
-    /// `disconnect`.
     Disconnect,
-    /// `is_connected`.
     IsConnected,
-    /// `read_rssi`.
     ReadRssi,
-    /// `request_mtu`.
     RequestMtu,
-    /// `discover_services`.
     DiscoverServices,
-    /// `read_characteristic`.
     ReadCharacteristic,
-    /// `write_characteristic`.
     WriteCharacteristic,
-    /// `subscribe_characteristic`.
     Subscribe,
-    /// `unsubscribe_characteristic`.
     Unsubscribe,
-    /// `read_descriptor`.
     ReadDescriptor,
-    /// `write_descriptor`.
     WriteDescriptor,
-    /// `connection_events`.
     ConnectionEvents,
 }
 
-/// The server-role call a one-shot failure is armed for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ServerOp {
-    /// `add_service`.
     AddService,
-    /// `remove_service`.
     RemoveService,
-    /// `start_advertising`.
     StartAdvertising,
-    /// `stop_advertising`.
     StopAdvertising,
-    /// `is_advertising`.
     IsAdvertising,
-    /// `set_characteristic_value`.
     SetCharacteristicValue,
-    /// `notify`.
     Notify,
-    /// `requests`.
     Requests,
 }
 
-/// A central backend whose devices, values and failures the test scripts.
-///
-/// Devices appear through `add_scanned_device` or `set_services`; the GATT db lives in memory:
-/// reads return the stored value, writes store it, and `request_mtu` reports the configured MTU.
 pub struct FakeBackend {
     state: Mutex<FakeState>,
 }
@@ -141,7 +102,6 @@ impl FakeDevice {
 }
 
 impl FakeState {
-    /// Pops the first armed failure for `op`, if one waits.
     fn take_fail(&mut self, op: FakeOp) -> Option<BluetoothError> {
         let index = self.fails.iter().position(|(what, _)| *what == op)?;
         self.fails.remove(index).map(|(_, error)| error)
@@ -197,7 +157,6 @@ fn descriptor_not_found() -> BluetoothError {
 }
 
 impl FakeBackend {
-    /// A backend with the adapter on, nothing scanning, no devices and no services.
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(FakeState {
@@ -217,14 +176,12 @@ impl FakeBackend {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Sets the adapter state and reports it through `state_changes`.
     pub fn set_adapter_state(&self, adapter_state: AdapterState) {
         let mut state = self.lock();
         state.adapter_state = adapter_state;
         let _ = state.state_tx.send(adapter_state);
     }
 
-    /// Registers the device, and delivers the result to a running scan whose filter matches.
     pub fn add_scanned_device(&self, result: ScanResult) {
         let mut state = self.lock();
         let device = state
@@ -242,23 +199,18 @@ impl FakeBackend {
         }
     }
 
-    /// Sets the device's GATT db, registering the device when needed.
     pub fn set_services(&self, id: &DeviceId, services: Vec<Service>) {
         self.lock().devices.entry(id.clone()).or_default().services = services;
     }
 
-    /// Sets the MTU `request_mtu` reports.
     pub fn set_mtu(&self, mtu: u16) {
         self.lock().mtu = mtu;
     }
 
-    /// Makes the next call of `op` fail with `error`, once. Arming the same op again stacks the
-    /// failures; each fires in the order it was armed.
     pub fn fail_next(&self, op: FakeOp, error: BluetoothError) {
         self.lock().fails.push_back((op, error));
     }
 
-    /// Marks the device disconnected and emits `ConnectionEvent::Disconnected` for it.
     pub fn simulate_disconnect(&self, id: &DeviceId) {
         let mut state = self.lock();
         if let Some(device) = state.devices.get_mut(id) {
@@ -269,7 +221,6 @@ impl FakeBackend {
             .send(ConnectionEvent::Disconnected(id.clone()));
     }
 
-    /// Sends a value to the current subscribers of the device's characteristic.
     pub fn inject_notification(
         &self,
         id: &DeviceId,
@@ -291,7 +242,6 @@ impl FakeBackend {
         }
     }
 
-    /// Emits a connection event as the platform would.
     pub fn inject_connection_event(&self, event: ConnectionEvent) {
         let _ = self.lock().connection_tx.send(event);
     }
@@ -339,7 +289,6 @@ impl CentralBackend for FakeBackend {
             return Box::pin(ready(Err(error)));
         }
         state.scanning = None;
-        // A fresh channel closes the old receivers, ending their streams.
         state.scan_tx = broadcast::channel(CHANNEL_CAPACITY).0;
         Box::pin(ready(Ok(())))
     }
@@ -626,11 +575,6 @@ impl CentralBackend for FakeBackend {
     }
 }
 
-/// A server backend whose services, advertising and failures the test scripts.
-///
-/// A simulated central subscribes to every characteristic with notify or indicate properties;
-/// `subscriber_count` reports it, and `notify` fails with `CharacteristicNotifyChangeFailed` for
-/// characteristics it never subscribed to.
 pub struct FakeServerBackend {
     state: Mutex<ServerState>,
 }
@@ -666,7 +610,6 @@ impl ServerState {
         }
     }
 
-    /// The simulated central subscribes to notify- and indicate-capable characteristics.
     fn subscribed(&self, service: &Uuid, characteristic: &Uuid) -> bool {
         self.services
             .iter()
@@ -687,7 +630,6 @@ impl ServerState {
 }
 
 impl FakeServerBackend {
-    /// A server with no services, not advertising, and no requests.
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(ServerState {
@@ -704,24 +646,18 @@ impl FakeServerBackend {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Makes the next call of `op` fail with `error`, once. Arming the same op again stacks the
-    /// failures; each fires in the order it was armed.
     pub fn fail_next_server(&self, op: ServerOp, error: BluetoothError) {
         self.lock().fails.push_back((op, error));
     }
 
-    /// Emits a request as a central would send it.
     pub fn inject_request(&self, request: GattRequest) {
         let _ = self.lock().request_tx.send(request);
     }
 
-    /// The values set through `set_characteristic_value`, in call order.
     pub fn captured_values(&self) -> Vec<(Uuid, Uuid, Vec<u8>)> {
         self.lock().captured.clone()
     }
 
-    /// How many centrals are subscribed to the characteristic: the simulated central for
-    /// notify- or indicate-capable characteristics, none otherwise.
     pub fn subscriber_count(&self, service: Uuid, characteristic: Uuid) -> usize {
         let state = self.lock();
         usize::from(state.subscribed(&service, &characteristic))
@@ -1178,9 +1114,7 @@ mod tests {
                 .code(),
             "ERR_BLUETOOTH_CHARACTERISTIC_NOT_FOUND"
         );
-        // 2A37 is notify-capable, so the simulated central is subscribed and the notify lands.
         server.notify(service, measurement, &[1]).await.unwrap();
-        // A plain read characteristic has no subscriber.
         let battery = Service {
             uuid: Uuid::parse("180F").unwrap(),
             primary: true,

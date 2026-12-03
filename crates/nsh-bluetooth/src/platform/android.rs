@@ -1,18 +1,11 @@
-//! Android bridge: the host app's BLE service over JNI. Pure mapping and codec helpers compile
-//! and test on every host; the native implementation is Android-only and backs both selectors.
-
 use std::sync::Arc;
 
 use crate::backend::{AdapterState, CentralBackend, ServerBackend};
 use crate::error::{BluetoothError, ErrorKind};
 
-/// Host error codes at or above this carry a `BleErrorCode` value from react-native-ble-plx's
-/// table (`.refs/react-native-ble-plx/src/BleError.js`), clear of Android's status range.
 const BRIDGE_ERROR_BASE: i32 = 10_000;
 
-/// One `BleErrorCode` value to its kind. `700`/`701` are this protocol's own server codes; plx
-/// has no peripheral role. Rows without a kind of their own (`202`, `505`) fall back to `Backend`.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))] // test-only off-target; the backend uses it on Android
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 fn ble_error_code_to_kind(code: i32) -> ErrorKind {
     match code {
         2 => ErrorKind::Cancelled,
@@ -33,14 +26,12 @@ fn ble_error_code_to_kind(code: i32) -> ErrorKind {
         300 | 301 => ErrorKind::ServicesDiscoveryFailed,
         302 => ErrorKind::ServiceNotFound,
         303 => ErrorKind::ServicesNotDiscovered,
-        // A failed characteristics discovery leaves them undiscovered; there is no finer kind.
         400 | 405 => ErrorKind::CharacteristicsNotDiscovered,
         401 => ErrorKind::CharacteristicWriteFailed,
         402 => ErrorKind::CharacteristicReadFailed,
         403 => ErrorKind::CharacteristicNotifyChangeFailed,
         404 => ErrorKind::CharacteristicNotFound,
         406 => ErrorKind::CharacteristicInvalidDataFormat,
-        // Same reasoning as characteristics; and 505 has no descriptor-format kind.
         500 | 504 => ErrorKind::DescriptorsNotDiscovered,
         501 => ErrorKind::DescriptorWriteFailed,
         502 => ErrorKind::DescriptorReadFailed,
@@ -54,9 +45,7 @@ fn ble_error_code_to_kind(code: i32) -> ErrorKind {
     }
 }
 
-/// A host status to its kind: `-1` unknown, `133` Android's GATT status, `10000+` a `BleErrorCode`
-/// per the plx table, `100..=999` the same table in its raw spelling. Everything else is `Backend`.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))] // test-only off-target; the backend uses it on Android
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 fn android_status_to_kind(status: i32) -> ErrorKind {
     match status {
         -1 => ErrorKind::Backend,
@@ -67,9 +56,7 @@ fn android_status_to_kind(status: i32) -> ErrorKind {
     }
 }
 
-/// A host status as a coded error, carrying the status (`133` arrives with `status` set). `-1`
-/// keeps no status; it is the host's "unknown".
-#[cfg_attr(not(target_os = "android"), allow(dead_code))] // test-only off-target; the backend uses it on Android
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 fn android_status_to_error(status: i32) -> BluetoothError {
     let error = BluetoothError::new(android_status_to_kind(status));
     if status == -1 {
@@ -79,23 +66,18 @@ fn android_status_to_error(status: i32) -> BluetoothError {
     }
 }
 
-/// `BluetoothAdapter.STATE_*` to the crate's adapter state. The turning states are transient,
-/// which the crate models as `Resetting`.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))] // test-only off-target; the backend uses it on Android
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 fn android_state_to_adapter_state(state: i32) -> AdapterState {
     match state {
-        10 => AdapterState::PoweredOff, // STATE_OFF
-        11 => AdapterState::Resetting,  // STATE_TURNING_ON
-        12 => AdapterState::On,         // STATE_ON
-        13 => AdapterState::Resetting,  // STATE_TURNING_OFF
+        10 => AdapterState::PoweredOff,
+        11 => AdapterState::Resetting,
+        12 => AdapterState::On,
+        13 => AdapterState::Resetting,
         _ => AdapterState::Unknown,
     }
 }
 
-/// The wire codec shared with the Java host: little-endian numbers, `u16` length prefixes,
-/// UTF-8 strings, UUIDs in their canonical form. Every layout here is part of the documented
-/// contract in `native` below.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))] // test-only off-target; the backend uses it on Android
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(super) mod wire {
     use crate::backend::{
         AdvertisementData, Characteristic, CharacteristicProperties, Descriptor, DeviceId,
@@ -106,16 +88,12 @@ pub(super) mod wire {
 
     use super::android_status_to_error;
 
-    /// A host notification decoded far enough to route and deliver it.
     #[derive(Debug, PartialEq)]
     pub(super) struct HostNotification {
-        /// The device the value arrived from, as the host spells its id.
         pub(super) device: String,
-        /// The value and the characteristic it belongs to.
         pub(super) value: ValueNotification,
     }
 
-    /// Cursor over a wire buffer. Every read is total: a short buffer answers `None`.
     struct Reader<'a> {
         bytes: &'a [u8],
         at: usize,
@@ -195,8 +173,6 @@ pub(super) mod wire {
         out.extend_from_slice(&value.to_le_bytes());
     }
 
-    /// Writes `text` with its u16 length prefix. `oversize` is the coded error for what the
-    /// prefix cannot carry, so an over-long input resolves instead of corrupting the frame.
     fn put_text(out: &mut Vec<u8>, text: &str, oversize: ErrorKind) -> Result<(), BluetoothError> {
         let bytes = text.as_bytes();
         let len = u16::try_from(bytes.len()).map_err(|_| BluetoothError::new(oversize))?;
@@ -209,7 +185,6 @@ pub(super) mod wire {
         put_text(out, uuid.as_str(), oversize)
     }
 
-    /// Writes `bytes` with its u16 length prefix, refusing what the prefix cannot carry.
     fn put_bytes(
         out: &mut Vec<u8>,
         bytes: &[u8],
@@ -231,8 +206,6 @@ pub(super) mod wire {
         Ok(())
     }
 
-    /// A bare list of canonical uuid strings. A list too long to count is a malformed set of
-    /// identifiers.
     pub(super) fn encode_uuid_list(uuids: &[Uuid]) -> Result<Vec<u8>, BluetoothError> {
         let oversize = ErrorKind::InvalidIdentifiers;
         let mut out = Vec::new();
@@ -243,8 +216,6 @@ pub(super) mod wire {
         Ok(out)
     }
 
-    /// A scan filter: the service-uuid list, then the device-id list. Anything too long for the
-    /// wire is a malformed identifier, and resolves as one.
     pub(super) fn encode_scan_filter(filter: &ScanFilter) -> Result<Vec<u8>, BluetoothError> {
         let oversize = ErrorKind::InvalidIdentifiers;
         let mut out = encode_uuid_list(&filter.service_uuids)?;
@@ -255,9 +226,6 @@ pub(super) mod wire {
         Ok(out)
     }
 
-    /// A served service tree, characteristic values included; the same layout
-    /// `discover_services` answers with. A value the u16 prefix cannot carry does not fit the
-    /// expected format; a tree too deep to count cannot be served.
     pub(super) fn encode_service(service: &Service) -> Result<Vec<u8>, BluetoothError> {
         let too_deep = ErrorKind::ServerFailed;
         let mut out = Vec::new();
@@ -287,7 +255,6 @@ pub(super) mod wire {
         Ok(out)
     }
 
-    /// The service tree `discover_services` answered with.
     pub(super) fn decode_services(bytes: &[u8]) -> Option<Vec<Service>> {
         let mut reader = Reader::new(bytes);
         let mut services = Vec::new();
@@ -333,7 +300,6 @@ pub(super) mod wire {
         Some(services)
     }
 
-    /// One scan result the host pushed.
     pub(super) fn decode_scan_result(bytes: &[u8]) -> Option<ScanResult> {
         let mut reader = Reader::new(bytes);
         let id = reader.text()?.to_owned();
@@ -358,7 +324,6 @@ pub(super) mod wire {
         })
     }
 
-    /// The device list `getSystemDevices` answered with.
     pub(super) fn decode_device_infos(bytes: &[u8]) -> Option<Vec<DeviceInfo>> {
         let mut reader = Reader::new(bytes);
         let mut devices = Vec::new();
@@ -373,7 +338,6 @@ pub(super) mod wire {
         Some(devices)
     }
 
-    /// One characteristic value the host pushed.
     pub(super) fn decode_notification(bytes: &[u8]) -> Option<HostNotification> {
         let mut reader = Reader::new(bytes);
         let device = reader.text()?.to_owned();
@@ -396,7 +360,6 @@ pub(super) mod wire {
         })
     }
 
-    /// One request a central sent to the served GATT table.
     pub(super) fn decode_gatt_request(bytes: &[u8]) -> Option<GattRequest> {
         let mut reader = Reader::new(bytes);
         let service_uuid = reader.uuid()?;
@@ -424,8 +387,6 @@ pub(super) mod wire {
         })
     }
 
-    /// Splits a value-bearing reply: a u32 status, then the payload. A non-zero status arrives
-    /// as the coded error, carrying the status itself.
     pub(super) fn reply_payload(reply: &[u8]) -> Result<&[u8], BluetoothError> {
         let status = reply
             .get(0..4)
@@ -441,7 +402,6 @@ pub(super) mod wire {
     }
 }
 
-/// The platform's central backend, if this platform has one and it is implemented.
 pub fn central_backend() -> Option<Arc<dyn CentralBackend>> {
     #[cfg(not(target_os = "android"))]
     {
@@ -453,7 +413,6 @@ pub fn central_backend() -> Option<Arc<dyn CentralBackend>> {
     }
 }
 
-/// The platform's server (peripheral role) backend, if this platform has one and it is implemented.
 pub fn server_backend() -> Option<Arc<dyn ServerBackend>> {
     #[cfg(not(target_os = "android"))]
     {
@@ -495,49 +454,10 @@ mod native {
 
     use super::{android_state_to_adapter_state, android_status_to_error, wire};
 
-    // The Java-side contract this bridge speaks. The class does not exist in NSH 0.8.0
-    // (docs/decisions.md #3), so on-device today every call resolves Unsupported; the day the
-    // host ships BLE, this is the shape it implements. All methods are static on
-    // `dev.supernsh.nsh.BluetoothBridge`, answer statuses per `android_status_to_error`
-    // (0 ok, -1 unknown, 133 an Android GATT status, 10000+ a BleErrorCode), and never throw.
-    //
-    //   int      registerCallbacks()                turn on the native dispatch below, idempotent
-    //   int      getAdapterState()                  BluetoothAdapter.STATE_* (10..13)
-    //   int      startScan(byte[] filter)           filter per `encode_scan_filter`
-    //   int      stopScan()
-    //   byte[]   getSystemDevices(byte[] uuidFilter)   uuid list in, device-info list out
-    //   int      connect(String deviceId)           resolves once the link is up or failed
-    //   int      disconnect(String deviceId)        ok when already disconnected
-    //   boolean  isConnected(String deviceId)
-    //   byte[]   readRssi(String deviceId)          payload: one i8
-    //   byte[]   requestMtu(String deviceId, int mtu)   payload: u16 negotiated
-    //   byte[]   discoverServices(String deviceId)  payload: service tree, values optional
-    //   byte[]   readCharacteristic(String deviceId, String serviceUuid, String characteristicUuid)
-    //   int      writeCharacteristic(String deviceId, String serviceUuid, String characteristicUuid, byte[] value, boolean withResponse)
-    //   int      setCharacteristicNotification(String deviceId, String serviceUuid, String characteristicUuid, boolean enable)
-    //   byte[]   readDescriptor(String deviceId, String serviceUuid, String characteristicUuid, String descriptorUuid)
-    //   int      writeDescriptor(String deviceId, String serviceUuid, String characteristicUuid, String descriptorUuid, byte[] value)
-    //   int      addService(byte[] service)         service tree per `encode_service`
-    //   int      removeService(String serviceUuid)
-    //   int      startAdvertising(String localName, byte[] serviceUuids)   null name for none
-    //   int      stopAdvertising()
-    //   boolean  isAdvertising()
-    //   int      setCharacteristicValue(String serviceUuid, String characteristicUuid, byte[] value)
-    //   int      notify(String serviceUuid, String characteristicUuid, byte[] value)
-    //
-    // Value-bearing methods answer a byte[] whose first u32 (little-endian) is the status and
-    // the rest the payload. The host calls back through the static natives at the bottom of
-    // this module, each spelled Java_dev_supernsh_nsh_BluetoothBridge_<method>.
-
-    /// One deadline under every host call: a stuck host resolves as `Timeout` instead of hanging
-    /// the caller, even though the blocked thread may linger.
     const OP_TIMEOUT: Duration = Duration::from_secs(30);
-    /// The crate-wide stream capacity; a lagged receiver resynchronises instead of failing.
     const CHANNEL_CAPACITY: usize = 32;
-    /// The host bridge class, in the dotted form `ClassLoader.loadClass` takes.
     const BRIDGE_CLASS: &str = "dev.supernsh.nsh.BluetoothBridge";
 
-    /// Host-pushed events, process-wide: the native callbacks have no `self` to carry.
     struct Sink {
         states: broadcast::Sender<AdapterState>,
         scan: broadcast::Sender<ScanResult>,
@@ -561,9 +481,6 @@ mod native {
         mutex.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Reads ndk-context's answer under a mutex: its 0.1 getter panics while uninitialized
-    /// (and again after a release), so the probe silences and catches that panic, and the
-    /// mutex keeps the hook swap from ever interleaving with itself.
     fn probe_android_context() -> Option<ndk_context::AndroidContext> {
         static PROBE: Mutex<()> = Mutex::new(());
         let _guard = lock(&PROBE);
@@ -575,9 +492,6 @@ mod native {
         probe.ok()
     }
 
-    /// The process's JavaVM pointer: once seen it is cached for the process (Android's VM
-    /// outlives every activity), while a missed probe retries on the next operation like
-    /// `register_callbacks` does. 0 means there is none yet.
     fn android_vm_raw() -> usize {
         static VM: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         if let Some(vm) = VM.get() {
@@ -590,21 +504,16 @@ mod native {
         vm
     }
 
-    /// The application context pointer, read fresh each operation: ndk-context may release it
-    /// when the activity is destroyed, and a cached pointer would then be stale. 0 means no
-    /// context is installed right now.
     fn android_context_raw() -> usize {
         probe_android_context().map_or(0, |context| context.context() as usize)
     }
 
-    /// Attachment and other JNI-layer failures land here; per-call mapping happens in `cleared`.
     impl From<jni::errors::Error> for BluetoothError {
         fn from(_: jni::errors::Error) -> Self {
             BluetoothError::new(ErrorKind::Backend)
         }
     }
 
-    /// Clears a pending exception after a failed Java call and maps the failure to `kind`.
     fn cleared<T>(
         env: &mut Env<'_>,
         result: Result<T, jni::errors::Error>,
@@ -621,8 +530,6 @@ mod native {
         }
     }
 
-    /// Loads the bridge class through the application's class loader; `find_class` from an
-    /// attached thread can miss app classes. A missing class resolves `Unsupported`.
     fn bridge_class<'env>(
         env: &mut Env<'env>,
         application: &JObject<'_>,
@@ -661,8 +568,6 @@ mod native {
 
     static CALLBACKS_REGISTERED: AtomicBool = AtomicBool::new(false);
 
-    /// One `registerCallbacks` per process turns the host's native dispatch on. The host call is
-    /// idempotent, so a first failed attempt is simply retried on the next operation.
     fn register_callbacks(env: &mut Env<'_>, class: &JClass<'_>) -> Result<(), BluetoothError> {
         if CALLBACKS_REGISTERED.load(Ordering::Relaxed) {
             return Ok(());
@@ -682,8 +587,6 @@ mod native {
         }
     }
 
-    /// A made Java call answering an int. Per the contract the host never throws, so a pending
-    /// exception means a missing method; it is cleared and resolved `Unsupported`.
     fn int_call(
         env: &mut Env<'_>,
         call: Result<jni::objects::JValueOwned<'_>, jni::errors::Error>,
@@ -693,7 +596,6 @@ mod native {
             .map_err(|_| BluetoothError::new(ErrorKind::Backend))
     }
 
-    /// Calls a static bridge method answering an int status.
     fn status_call<'sig, 'sig_args, N, S>(
         env: &mut Env<'_>,
         class: &JClass<'_>,
@@ -709,7 +611,6 @@ mod native {
         check_status(int_call(env, call)?)
     }
 
-    /// Calls a static bridge method answering a boolean.
     fn bool_call<'sig, 'sig_args, N, S>(
         env: &mut Env<'_>,
         class: &JClass<'_>,
@@ -727,7 +628,6 @@ mod native {
             .map_err(|_| BluetoothError::new(ErrorKind::Backend))
     }
 
-    /// Calls a static bridge method answering `byte[]`: a u32 status, then the payload.
     fn bytes_call<'sig, 'sig_args, N, S>(
         env: &mut Env<'_>,
         class: &JClass<'_>,
@@ -768,8 +668,6 @@ mod native {
         Ok(array.into())
     }
 
-    /// Runs `work` attached to the VM with the bridge class resolved and callbacks registered.
-    /// Missing pieces resolve coded: no ndk-context, class or method means `Unsupported`.
     fn with_host<R>(
         work: impl FnOnce(&mut Env<'_>, &JClass<'_>) -> Result<R, BluetoothError>,
     ) -> Result<R, BluetoothError> {
@@ -777,18 +675,14 @@ mod native {
         if vm_raw == 0 {
             return Err(BluetoothError::new(ErrorKind::Unsupported));
         }
-        // Read fresh each call: ndk-context may release the context between operations.
         let context_raw = android_context_raw();
         if context_raw == 0 {
             return Err(BluetoothError::new(ErrorKind::Unsupported));
         }
         // SAFETY: the integer is the JavaVM pointer ndk-context handed out this process;
-        // Android's VM is process-lifetime, and `from_raw` only wraps and null-checks it.
         let vm = unsafe { JavaVM::from_raw(vm_raw as *mut _) };
         vm.attach_current_thread(|env| {
             // SAFETY: the jobject is owned by ndk-context (never deleted here; the wrapper
-            // has no Drop side effect) and was read fresh for this call, so borrowing it for
-            // the duration of this attached closure is as safe as ndk-context allows.
             let application = unsafe { JObject::from_raw(env, context_raw as *mut _) };
             let class = bridge_class(env, &application)?;
             register_callbacks(env, &class)?;
@@ -796,7 +690,6 @@ mod native {
         })
     }
 
-    /// Runs a blocking host call on the blocking pool under the operation deadline.
     async fn host_op<R, F>(work: F) -> Result<R, BluetoothError>
     where
         F: FnOnce() -> Result<R, BluetoothError> + Send + 'static,
@@ -808,7 +701,6 @@ mod native {
         }
     }
 
-    /// The strings the GATT calls address a characteristic by.
     fn gatt_paths(id: &DeviceId, characteristic: &Characteristic) -> (String, String, String) {
         (
             id.as_str().to_owned(),
@@ -817,7 +709,6 @@ mod native {
         )
     }
 
-    /// The subscription key of a device characteristic, from the wire strings.
     fn subscription_key(
         device: &str,
         service: &str,
@@ -888,7 +779,6 @@ mod native {
             &self,
             service_uuids: &[Uuid],
         ) -> BackendFuture<'_, Result<Vec<DeviceInfo>, BluetoothError>> {
-            // The borrowed uuid list cannot cross into the blocking closure; encode up front.
             let payload = match wire::encode_uuid_list(service_uuids) {
                 Ok(payload) => payload,
                 Err(error) => return Box::pin(ready(Err(error))),
@@ -1106,7 +996,6 @@ mod native {
                             JValue::Bool(true),
                         ],
                     )?;
-                    // A fresh receiver on an existing channel keeps one logical subscription.
                     let key = subscription_key(&id, &service, &char)?;
                     let sender = lock(&sink().subscriptions)
                         .entry(key)
@@ -1390,10 +1279,6 @@ mod native {
         }
     }
 
-    // The host's dispatch targets: static natives on the bridge class. Each is best-effort — a
-    // malformed payload drops, a Java failure logs and resolves, and a panic never unwinds
-    // into the JVM.
-
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_dev_supernsh_nsh_BluetoothBridge_onAdapterState<'caller>(
         mut unowned_env: jni::EnvUnowned<'caller>,
@@ -1557,8 +1442,6 @@ mod tests {
                 kind,
                 "offset code {code}"
             );
-            // Below 100 the raw spelling collides with Android's own GATT statuses, so only
-            // codes from 100 up are accepted in raw form.
             if code >= 100 {
                 assert_eq!(android_status_to_kind(code), kind, "raw plx code {code}");
             }
@@ -1583,7 +1466,6 @@ mod tests {
             android_status_to_kind(10_504),
             ErrorKind::DescriptorsNotDiscovered
         );
-        // plx rows the crate has no kind for, and the protocol's own server codes.
         assert_eq!(android_status_to_kind(202), ErrorKind::Backend);
         assert_eq!(android_status_to_kind(505), ErrorKind::Backend);
         assert_eq!(android_status_to_kind(10_700), ErrorKind::AdvertiseFailed);
@@ -1648,7 +1530,6 @@ mod tests {
         let encoded = wire::encode_service(&service).unwrap();
         let decoded = wire::decode_services(&encoded).unwrap();
         assert_eq!(decoded, vec![service]);
-        // A tree without characteristic values decodes with `value: None`.
         let mut bare = heart_rate_service();
         bare.characteristics[0].value = None;
         assert_eq!(
@@ -1656,7 +1537,6 @@ mod tests {
             vec![bare.clone()]
         );
         assert_eq!(bare.characteristics[0].value, None);
-        // An empty tree answers empty, not none.
         assert_eq!(wire::decode_services(&[0, 0]), Some(Vec::new()));
     }
 
@@ -1684,8 +1564,8 @@ mod tests {
         wire_bytes.extend_from_slice(&1u16.to_le_bytes());
         wire_bytes.extend_from_slice(&4u16.to_le_bytes());
         wire_bytes.extend_from_slice(b"180D");
-        wire_bytes.push(0); // no manufacturer data
-        wire_bytes.push(0); // no tx power
+        wire_bytes.push(0);
+        wire_bytes.push(0);
         let result = wire::decode_scan_result(&wire_bytes).unwrap();
         assert_eq!(result.id.as_str(), "watch:1");
         assert_eq!(result.name.as_deref(), Some("Band"));
@@ -1705,7 +1585,7 @@ mod tests {
         devices.extend_from_slice(&1u16.to_le_bytes());
         devices.extend_from_slice(&2u16.to_le_bytes());
         devices.extend_from_slice(b"AA");
-        devices.push(0); // no name
+        devices.push(0);
         let decoded = wire::decode_device_infos(&devices).unwrap();
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].id.as_str(), "AA");
@@ -1808,7 +1688,6 @@ mod tests {
 
     #[test]
     fn oversize_payloads_resolve_coded_instead_of_a_lying_frame() {
-        // A device id the u16 prefix cannot carry is a malformed identifier.
         let filter = crate::backend::ScanFilter {
             service_uuids: Vec::new(),
             device_ids: vec![crate::backend::DeviceId::new("x".repeat(70_000))],
@@ -1823,7 +1702,6 @@ mod tests {
             "ERR_BLUETOOTH_INVALID_IDENTIFIERS"
         );
 
-        // A characteristic value the prefix cannot carry does not fit the expected format.
         let mut service = heart_rate_service();
         service.characteristics[0].value = Some(vec![0u8; 70_000]);
         assert_eq!(
@@ -1831,7 +1709,6 @@ mod tests {
             "ERR_BLUETOOTH_CHARACTERISTIC_INVALID_DATA_FORMAT"
         );
 
-        // A tree whose entry count overflows the u16 prefix cannot be served.
         let mut deep = heart_rate_service();
         deep.included_services = vec![Uuid::parse("180F").unwrap(); 70_000];
         assert_eq!(
@@ -1839,7 +1716,6 @@ mod tests {
             "ERR_BLUETOOTH_SERVER_FAILED"
         );
 
-        // In-range payloads still encode through the same paths.
         assert!(wire::encode_scan_filter(&crate::backend::ScanFilter::default()).is_ok());
     }
 }

@@ -1,6 +1,3 @@
-//! Adapter state, permissions and the connect lifecycle, driven through the public `Central`,
-//! `Device` and `Server` API over the fake and the unsupported backends.
-
 use std::{
     future::{Future, pending, ready},
     sync::Arc,
@@ -16,7 +13,6 @@ use nsh_bluetooth::{
 };
 use tokio::sync::broadcast;
 
-/// A hang is the bug: every guarded call must resolve within this bound.
 const RESOLVE_BOUND: Duration = Duration::from_secs(5);
 
 async fn resolves<T>(future: impl Future<Output = T>) -> T {
@@ -44,7 +40,7 @@ fn heart_rate_services() -> Vec<Service> {
         characteristics: vec![Characteristic {
             uuid: Uuid::parse("2A37").unwrap(),
             service_uuid: Uuid::parse("180D").unwrap(),
-            properties: CharacteristicProperties::from_bits(0x12), // read | notify
+            properties: CharacteristicProperties::from_bits(0x12),
             descriptors: vec![Descriptor {
                 uuid: Uuid::parse("2902").unwrap(),
                 characteristic_uuid: Uuid::parse("2A37").unwrap(),
@@ -56,7 +52,6 @@ fn heart_rate_services() -> Vec<Service> {
     }]
 }
 
-/// A connected watch with its services discovered, over the fake.
 async fn connected_watch() -> (Arc<FakeBackend>, Central, Device) {
     let fake = FakeBackend::new();
     let central = Central::new(fake.clone());
@@ -70,7 +65,6 @@ async fn connected_watch() -> (Arc<FakeBackend>, Central, Device) {
     (fake, central, device)
 }
 
-/// A backend whose connect never resolves, to race the timeout and the cancel against.
 struct PendingBackend;
 
 impl CentralBackend for PendingBackend {
@@ -200,10 +194,7 @@ async fn bluetooth_off_reports_powered_off() {
         resolves(central.state()).await.unwrap(),
         AdapterState::PoweredOff
     );
-    // Off is still a usable stack; only Unsupported clears this.
     assert!(resolves(central.is_supported()).await);
-    // The fake does not gate scan on the adapter state; the platform bridge does, and its
-    // refusal is what fail_next scripts.
     fake.fail_next(
         FakeOp::StartScan,
         BluetoothError::new(ErrorKind::PoweredOff),
@@ -312,7 +303,6 @@ async fn unsupported_platform_codes_every_call() {
         "ERR_BLUETOOTH_UNSUPPORTED"
     );
 
-    // The discovery guard runs before the backend, so GATT calls report the missing discovery.
     let characteristic = heart_rate_services().remove(0).characteristics.remove(0);
     let descriptor = heart_rate_services()
         .remove(0)
@@ -342,7 +332,6 @@ async fn unsupported_platform_codes_every_call() {
         "ERR_BLUETOOTH_SERVICES_NOT_DISCOVERED"
     );
 
-    // The backend itself refuses the GATT calls; the wrapper's guard would mask this.
     let backend = UnsupportedBackend;
     let id = DeviceId::new("any");
     assert_eq!(
@@ -472,7 +461,6 @@ async fn invalid_identifier_rejected() {
             "{malformed}"
         );
     }
-    // Lookups take typed ids from a scan; an id nothing delivered is refused, not used.
     let central = Central::new(FakeBackend::new());
     let ghost = central.device(&DeviceId::new("ghost"));
     let error = resolves(ghost.connect(ConnectOptions::default()))
@@ -485,7 +473,6 @@ async fn invalid_identifier_rejected() {
 async fn connect_timeout_resolves_once() {
     let central = Central::new(Arc::new(PendingBackend));
     let device = central.device(&DeviceId::new("watch"));
-    // The backend never answers; the option's deadline resolves the connect exactly once.
     let error = resolves(device.connect(ConnectOptions {
         timeout: Some(Duration::from_millis(25)),
         max_attempts: 9,
@@ -493,7 +480,6 @@ async fn connect_timeout_resolves_once() {
     .await
     .unwrap_err();
     assert_eq!(error.code(), "ERR_BLUETOOTH_TIMEOUT");
-    // A zero timeout is a deadline already passed.
     let error = resolves(device.connect(ConnectOptions {
         timeout: Some(Duration::ZERO),
         max_attempts: 1,
@@ -511,7 +497,6 @@ async fn connect_retries_android_133() {
     fake.add_scanned_device(scan_result("ring", "180D"));
     let status_133 = || BluetoothError::new(ErrorKind::ConnectFailed).with_status(133);
 
-    // The first try fails with 133; two attempts succeed on the second.
     fake.fail_next(FakeOp::Connect, status_133());
     let watch = central.device(&DeviceId::new("watch"));
     resolves(watch.connect(ConnectOptions {
@@ -522,7 +507,6 @@ async fn connect_retries_android_133() {
     .unwrap();
     assert!(resolves(watch.is_connected()).await.unwrap());
 
-    // One attempt surfaces the 133 instead of retrying it away.
     fake.fail_next(FakeOp::Connect, status_133());
     let ring = central.device(&DeviceId::new("ring"));
     let error = resolves(ring.connect(ConnectOptions {
@@ -562,7 +546,6 @@ async fn cancel_connect_returns_cancelled() {
         }))
         .await
     });
-    // Give the connect a turn to register its cancel slot.
     for _ in 0..100 {
         tokio::task::yield_now().await;
     }
@@ -573,7 +556,6 @@ async fn cancel_connect_returns_cancelled() {
         .expect("the connect task joins")
         .unwrap_err();
     assert_eq!(error.code(), "ERR_BLUETOOTH_CANCELLED");
-    // With nothing pending, the cancel is still Ok.
     cancel_device.cancel_connect().unwrap();
 }
 
@@ -583,12 +565,10 @@ async fn disconnect_is_idempotent() {
     let central = Central::new(fake.clone());
     fake.add_scanned_device(scan_result("watch", "180D"));
     let device = central.device(&DeviceId::new("watch"));
-    // Never connected: disconnecting is still Ok, twice.
     resolves(device.disconnect()).await.unwrap();
     resolves(device.disconnect()).await.unwrap();
     assert!(!resolves(device.is_connected()).await.unwrap());
 
-    // And after a real connect.
     resolves(device.connect(ConnectOptions::default()))
         .await
         .unwrap();

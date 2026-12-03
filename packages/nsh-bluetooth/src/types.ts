@@ -1,21 +1,16 @@
 import { bluetoothError } from "./errors.js";
 
-/** Adapter power state, mirroring CoreBluetooth's CBManagerState plus Android's off states. */
 export type AdapterState = "unknown" | "unsupported" | "unauthorized" | "poweredOff" | "resetting" | "on";
 
 declare const uuidBrand: unique symbol;
-/** A canonical lowercase hyphenated UUID, produced by `parseUuid`. */
 export type Uuid = string & { readonly [uuidBrand]: true };
 
 declare const deviceBrand: unique symbol;
-/** An opaque platform device id, as handed out by a scan or `systemDevices`. */
 export type DeviceId = string & { readonly [deviceBrand]: true };
 
 const FULL_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const BASE = "-0000-1000-8000-00805f9b34fb";
 
-/** Parses a full, 32-bit or 16-bit UUID into its full lowercase form; anything else, padded
- * input included, throws `ERR_BLUETOOTH_INVALID_IDENTIFIERS`. */
 export function parseUuid(value: string): Uuid {
   const lowered = value.toLowerCase();
   const expanded =
@@ -33,7 +28,6 @@ export interface DeviceInfo {
   name?: string;
 }
 
-/** GATT property flags; `true` means the characteristic allows that use. */
 export interface CharacteristicProperties {
   read?: boolean;
   write?: boolean;
@@ -61,13 +55,11 @@ export interface ScanResult {
   advertisement: AdvertisementData;
 }
 
-/** Empty (or missing) lists match everything; a non-empty list matches on any member. */
 export interface ScanFilter {
   serviceUuids?: Uuid[];
   deviceIds?: DeviceId[];
 }
 
-/** `true` when the result satisfies the filter; empty filter lists match everything. */
 export function scanFilterMatches(filter: ScanFilter, result: ScanResult): boolean {
   const services = filter.serviceUuids ?? [];
   const devices = filter.deviceIds ?? [];
@@ -110,7 +102,6 @@ export type GattRequestKind =
   | { type: "read"; offset: number }
   | { type: "write"; offset: number; data: Uint8Array; withResponse: boolean };
 
-/** A request a remote central made against our GATT server. */
 export interface GattRequest {
   serviceUuid: Uuid;
   characteristicUuid: Uuid;
@@ -126,7 +117,6 @@ function copyBytes(value: Uint8Array): Uint8Array {
   return new Uint8Array(value);
 }
 
-/** Deep copy, so a consumer or a backend cannot mutate the other side's view of the GATT tree. */
 export function cloneCharacteristic(characteristic: Characteristic): Characteristic {
   return {
     uuid: characteristic.uuid,

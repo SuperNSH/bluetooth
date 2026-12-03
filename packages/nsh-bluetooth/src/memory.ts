@@ -19,7 +19,6 @@ import type {
 } from "./types.js";
 import { cloneCharacteristic, cloneService, cloneServices, parseUuid, scanFilterMatches } from "./types.js";
 
-/** The central ops `failNext` can script, one entry per backend method. */
 export type FakeOp =
   | "adapterState"
   | "stateChanges"
@@ -40,7 +39,6 @@ export type FakeOp =
   | "writeDescriptor"
   | "connectionEvents";
 
-/** The server ops `failNextServer` can script. */
 export type ServerOp =
   | "addService"
   | "removeService"
@@ -51,7 +49,6 @@ export type ServerOp =
   | "notify"
   | "requests";
 
-/** One recorded characteristic write: what the device received, and how it was sent. */
 export interface RecordedWrite {
   device: DeviceId;
   characteristic: Uuid;
@@ -59,44 +56,30 @@ export interface RecordedWrite {
   writeType: WriteType;
 }
 
-/** A value set through `setCharacteristicValue`, in call order. */
 export interface CapturedValue {
   service: Uuid;
   characteristic: Uuid;
   value: Uint8Array;
 }
 
-/** The memory central backend plus the handles a test uses to steer it. */
 export interface MemoryCentralBackend extends CentralBackend {
   setAdapterState(state: AdapterState): void;
-  /** Registers the device, and delivers the result to a running scan whose filter matches. */
   addScannedDevice(result: ScanResult): void;
-  /** Sets the device's GATT db, registering the device when needed. */
   setServices(deviceId: string, services: Service[]): void;
-  /** The MTU every requestMtu negotiates to; default 185. */
   setMtu(mtu: number): void;
-  /** One-shot: the next call of that op rejects with exactly this error, then clears. */
   failNext(op: FakeOp, error: BluetoothError): void;
-  /** Marks the device disconnected and emits `disconnected` for it. */
   simulateDisconnect(deviceId: string): void;
   injectNotification(deviceId: string, characteristic: Characteristic, value: Uint8Array): void;
   injectConnectionEvent(event: ConnectionEvent): void;
-  /** Holds connects to this device until `finishConnect` answers them. */
   holdConnect(deviceId: string): void;
-  /** Answers held connects: `true` connects, `false` rejects `ERR_BLUETOOTH_CONNECT_FAILED`. */
   finishConnect(deviceId: string, connected: boolean): boolean;
-  /** Every characteristic write the backend stored, in order. */
   writes(): RecordedWrite[];
 }
 
-/** The memory server backend plus the handles a test uses to steer it. */
 export interface MemoryServerBackend extends ServerBackend {
   failNextServer(op: ServerOp, error: BluetoothError): void;
   injectRequest(request: GattRequest): void;
-  /** The values set through `setCharacteristicValue`, in call order. */
   capturedValues(): CapturedValue[];
-  /** How many centrals are subscribed: the simulated one for notify- or indicate-capable
-   * characteristics, none otherwise. */
   subscriberCount(serviceUuid: string, characteristicUuid: string): number;
 }
 
@@ -132,7 +115,6 @@ function newDevice(result?: ScanResult): FakeDevice {
   };
 }
 
-/** A deterministic central: an in-memory GATT db, one scan, and scripted one-shot failures. */
 export function createMemoryBackend(): MemoryCentralBackend {
   let adapterState: AdapterState = "on";
   const stateFeed = new Broadcast<AdapterState>();
@@ -152,7 +134,6 @@ export function createMemoryBackend(): MemoryCentralBackend {
   const descriptorKey = (descriptor: Descriptor): string =>
     `${descriptor.serviceUuid}|${descriptor.characteristicUuid}|${descriptor.uuid}`;
 
-  // Mirrors fake.rs: an unknown device is not found, a known one must be connected.
   const connectedDevice = (deviceId: string): FakeDevice => {
     const device = devices.get(deviceId);
     if (device === undefined) throw bluetoothError("ERR_BLUETOOTH_DEVICE_NOT_FOUND");
@@ -207,7 +188,6 @@ export function createMemoryBackend(): MemoryCentralBackend {
       if (error !== undefined) throw error;
       if (scanFilter !== null) throw bluetoothError("ERR_BLUETOOTH_IN_PROGRESS");
       scanFilter = filter;
-      // A fresh channel closes the old receivers, ending their streams.
       scanFeed?.close();
       scanFeed = new Broadcast<ScanResult>();
       return scanFeed.subscribe();
@@ -303,7 +283,6 @@ export function createMemoryBackend(): MemoryCentralBackend {
       const device = connectedDevice(deviceId);
       const known = findCharacteristic(device, characteristic);
       if (known === undefined) throw bluetoothError("ERR_BLUETOOTH_CHARACTERISTIC_NOT_FOUND");
-      // The write lands in the tree, so a later discovery serves the post-write value.
       known.value = copyBytes(value);
       writeLog.push({ device: deviceId, characteristic: characteristic.uuid, value: copyBytes(value), writeType });
     },
@@ -422,7 +401,6 @@ export function createMemoryBackend(): MemoryCentralBackend {
   };
 }
 
-/** A deterministic GATT server: a service table, an advertising flag, and scripted failures. */
 export function createMemoryServerBackend(): MemoryServerBackend {
   const services: Service[] = [];
   let advertising = false;
@@ -438,7 +416,6 @@ export function createMemoryServerBackend(): MemoryServerBackend {
   const findCharacteristic = (serviceUuid: string, characteristicUuid: string): Characteristic | undefined =>
     findService(serviceUuid)?.characteristics.find((characteristic) => characteristic.uuid === characteristicUuid);
 
-  // The simulated central subscribes to notify- and indicate-capable characteristics.
   const subscribed = (serviceUuid: string, characteristicUuid: string): boolean => {
     const characteristic = findCharacteristic(serviceUuid, characteristicUuid);
     return characteristic !== undefined && (characteristic.properties.notify === true || characteristic.properties.indicate === true);

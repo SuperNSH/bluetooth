@@ -6,8 +6,6 @@ function done<T>(): IteratorResult<T> {
   return { value: undefined, done: true };
 }
 
-/** Fan-out stream with tokio broadcast semantics: a 32-item ring; a reader that fell behind
- * skips to the newest 32 items, and buffered items stay readable after the close. */
 export class Broadcast<T> {
   private readonly ring: Array<T | undefined> = new Array<T | undefined>(CAPACITY);
   private sent = 0;
@@ -60,7 +58,6 @@ export class Broadcast<T> {
             parked = null;
           }
         },
-        // return() must wake a parked next(), or the consumer's loop would never settle.
         async return(): Promise<IteratorResult<T>> {
           finished = true;
           parked?.();
@@ -71,7 +68,6 @@ export class Broadcast<T> {
   }
 }
 
-/** A stream whose every iteration rejects with the coded error. */
 export function failingStream<T>(error: BluetoothError): AsyncIterable<T> {
   return {
     [Symbol.asyncIterator]: () => ({

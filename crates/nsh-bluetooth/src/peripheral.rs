@@ -1,5 +1,3 @@
-//! `Server`: the peripheral role, with one advertisement at a time over a backend.
-
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::sync::broadcast;
@@ -7,24 +5,18 @@ use tokio::sync::broadcast;
 use crate::backend::{AdvertiseOptions, GattRequest, ServerBackend, Service, Uuid};
 use crate::error::{BluetoothError, ErrorKind};
 
-/// One advertisement per `Server`. `active` names the generation that owns the slot, so a stop
-/// or a stale start of an older call cannot clear a newer claim.
 #[derive(Default)]
 struct AdvertiseGate {
     next: u64,
     active: Option<u64>,
 }
 
-/// The peripheral role: serve GATT services and advertise them.
-///
-/// One advertisement runs per `Server` at a time; a second gets `ERR_BLUETOOTH_IN_PROGRESS`.
 pub struct Server {
     backend: Arc<dyn ServerBackend>,
     advertising: Mutex<AdvertiseGate>,
 }
 
 impl Server {
-    /// A server over `backend`. Tests and fakes use this.
     pub fn new(backend: Arc<dyn ServerBackend>) -> Self {
         Self {
             backend,
@@ -38,8 +30,6 @@ impl Server {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The target's server, or `ERR_BLUETOOTH_UNSUPPORTED` when the platform has no server
-    /// backend, the web included.
     pub fn platform_server() -> Result<Self, BluetoothError> {
         match crate::platform::server_backend() {
             Some(backend) => Ok(Self::new(backend)),
@@ -47,26 +37,20 @@ impl Server {
         }
     }
 
-    /// Serves `service`. A duplicate service UUID fails with `ERR_BLUETOOTH_SERVER_FAILED`.
     pub async fn add_service(&self, service: Service) -> Result<(), BluetoothError> {
         self.backend.add_service(service).await
     }
 
-    /// Stops serving the service. Ok when no such service is served.
     pub async fn remove_service(&self, uuid: Uuid) -> Result<(), BluetoothError> {
         self.backend.remove_service(uuid).await
     }
 
-    /// Starts advertising. One advertisement runs at a time; a second gets
-    /// `ERR_BLUETOOTH_IN_PROGRESS`. Dropping the call while the backend starts rolls the claim
-    /// back; a start that completes after a stop re-asserts the claim, mirroring the backend.
     pub async fn advertise(&self, options: AdvertiseOptions) -> Result<(), BluetoothError> {
         let generation = {
             let mut gate = self.gate();
             if gate.active.is_some() {
                 return Err(BluetoothError::new(ErrorKind::InProgress));
             }
-            // Claim before the await, so two concurrent calls cannot both start.
             let generation = gate.next;
             gate.next += 1;
             gate.active = Some(generation);
@@ -82,12 +66,10 @@ impl Server {
                 slot.keep();
                 Ok(())
             }
-            // The slot's drop rolls the claim back.
             Err(error) => Err(error),
         }
     }
 
-    /// Stops advertising. Ok when not advertising.
     pub async fn stop_advertising(&self) -> Result<(), BluetoothError> {
         let result = self.backend.stop_advertising().await;
         if result.is_ok() {
@@ -96,12 +78,10 @@ impl Server {
         result
     }
 
-    /// Whether the server is advertising.
     pub fn is_advertising(&self) -> bool {
         self.gate().active.is_some()
     }
 
-    /// Sets a served characteristic's value, for the centrals that read it.
     pub async fn set_characteristic_value(
         &self,
         service: Uuid,
@@ -113,9 +93,6 @@ impl Server {
             .await
     }
 
-    /// Pushes a value to the subscribed centrals. An unknown handle fails with
-    /// `ERR_BLUETOOTH_CHARACTERISTIC_NOT_FOUND` or `ERR_BLUETOOTH_SERVICE_NOT_FOUND`, and no
-    /// subscriber with `ERR_BLUETOOTH_CHARACTERISTIC_NOTIFY_CHANGE_FAILED`.
     pub async fn notify(
         &self,
         service: Uuid,
@@ -125,15 +102,11 @@ impl Server {
         self.backend.notify(service, characteristic, data).await
     }
 
-    /// The requests the centrals send, from the next one on.
     pub async fn requests(&self) -> Result<broadcast::Receiver<GattRequest>, BluetoothError> {
         self.backend.requests().await
     }
 }
 
-/// Holds one advertise start's claim. A start that is dropped or refused rolls its own
-/// generation back; a start that completes after a stop re-asserts the claim, because the
-/// backend is advertising again and no newer claim may be clobbered.
 struct AdvertiseSlot<'a> {
     gate: &'a Mutex<AdvertiseGate>,
     generation: u64,
@@ -141,7 +114,6 @@ struct AdvertiseSlot<'a> {
 }
 
 impl AdvertiseSlot<'_> {
-    /// Adopts the completed start: keep the claim, filling the hole a stop left.
     fn keep(&mut self) {
         self.armed = false;
         let mut gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
@@ -258,7 +230,6 @@ mod tests {
             fake.captured_values(),
             vec![(service.clone(), measurement.clone(), vec![1, 2])]
         );
-        // 2A37 is notify-capable, so the simulated central takes the notify.
         server
             .notify(service.clone(), measurement.clone(), &[1])
             .await
@@ -290,8 +261,6 @@ mod tests {
 
     #[tokio::test]
     async fn an_unsupported_platform_has_no_server() {
-        // No platform serves a server backend yet (the web bridge is central-only); whichever
-        // area lands one owns this expectation from then on.
         if let Err(error) = Server::platform_server() {
             assert_eq!(error.code(), "ERR_BLUETOOTH_UNSUPPORTED");
         }
@@ -306,7 +275,6 @@ mod tests {
         assert!(!server.is_advertising());
     }
 
-    /// A server backend whose start_advertising waits on a gate, to hold a call mid-start.
     struct GatedServer {
         start_gate: tokio::sync::watch::Receiver<bool>,
     }
@@ -382,7 +350,6 @@ mod tests {
         }));
         {
             let mut call = std::pin::pin!(server.advertise(AdvertiseOptions::default()));
-            // The slot is claimed, the backend never answers, and the call is abandoned.
             let _ = tokio::time::timeout(Duration::from_millis(25), call.as_mut()).await;
         }
         assert!(!server.is_advertising());
@@ -392,7 +359,6 @@ mod tests {
         )
         .await
         {
-            // Still starting: the second call passed the slot and waits on the backend.
             Err(_still_starting) => {}
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
@@ -408,10 +374,8 @@ mod tests {
             start_gate: gate_rx,
         }));
         let mut call = std::pin::pin!(server.advertise(AdvertiseOptions::default()));
-        // The claim is made; the backend start waits on the gate.
         let _ = tokio::time::timeout(Duration::from_millis(25), call.as_mut()).await;
         assert!(server.is_advertising());
-        // A stop lands while the start is still in flight, then the start succeeds after it.
         server.stop_advertising().await.unwrap();
         assert!(!server.is_advertising());
         gate_tx.send(true).unwrap();
