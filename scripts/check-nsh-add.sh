@@ -30,6 +30,8 @@ nsh check
 grep -q 'nextEvent(): Promise<NativeBluetoothEvent | null>;' .nsh/types/nsh-bluetooth/native.d.ts
 grep -q 'requestPermission(): Promise<string>;' .nsh/types/nsh-bluetooth/native.d.ts
 grep -q 'readRssi(id: string): Promise<number>;' .nsh/types/nsh-bluetooth/native.d.ts
+grep -q 'startScan(scanId: number, filter?: NativeScanFilter | null): Promise<void>;' .nsh/types/nsh-bluetooth/native.d.ts
+grep -q 'stopEvents(): Promise<void>;' .nsh/types/nsh-bluetooth/native.d.ts
 grep -q 'startAdvertising(options?: NativeAdvertiseOptions | null): Promise<void>;' .nsh/types/nsh-bluetooth/native.d.ts
 nsh build
 sed -i.bak 's/Central/Centralx/g' App.tsx

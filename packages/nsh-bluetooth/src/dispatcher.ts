@@ -37,6 +37,7 @@ export interface DispatcherGattRequest {
 
 export interface DispatcherEvent {
   kind: string;
+  scanId?: number | null;
   adapterState?: string | null;
   scanResult?: DispatcherScanResult | null;
   deviceId?: string | null;
@@ -51,9 +52,9 @@ export type DispatcherConnectionEvent =
 
 export interface DispatcherNative {
   startEvents(): Promise<void>;
-  stopEvents(): void;
+  stopEvents(): Promise<void>;
   nextEvent(): Promise<DispatcherEvent | null>;
-  startScan(filter: { serviceUuids: string[]; deviceIds: string[] }): Promise<void>;
+  startScan(scanId: number, filter: { serviceUuids: string[]; deviceIds: string[] }): Promise<void>;
   stopScan(): Promise<void>;
   subscribeCharacteristic(id: string, characteristic: DispatcherCharacteristic): Promise<void>;
   unsubscribeCharacteristic(id: string, characteristic: DispatcherCharacteristic): Promise<void>;
@@ -155,7 +156,8 @@ export class Dispatcher {
   private readonly connections = new Group<DispatcherConnectionEvent>();
   private readonly requestGroup = new Group<DispatcherGattRequest>();
   private readonly notifications = new Map<string, Channel<DispatcherNotification>>();
-  private scan: Channel<DispatcherScanResult> | null = null;
+  private scan: { id: number; channel: Channel<DispatcherScanResult> } | null = null;
+  private nextScanId = 0;
   private ready: Promise<void> | null = null;
   private server: Promise<void> | null = null;
   private stopped = false;
@@ -184,17 +186,19 @@ export class Dispatcher {
     filter: DispatcherScanFilter,
   ): Promise<AsyncIterable<DispatcherScanResult>> {
     await this.ensureLoop();
-    this.scan?.close();
+    const id = this.nextScanId;
+    this.nextScanId += 1;
+    this.scan?.channel.close();
     const channel = new Channel<DispatcherScanResult>();
-    this.scan = channel;
+    this.scan = { id, channel };
     try {
-      await this.native.startScan({
+      await this.native.startScan(id, {
         serviceUuids: [...(filter.serviceUuids ?? [])],
         deviceIds: [...(filter.deviceIds ?? [])],
       });
     } catch (error) {
       channel.fail(error);
-      if (this.scan === channel) this.scan = null;
+      if (this.scan?.channel === channel) this.scan = null;
       throw error;
     }
     return channel;
@@ -230,12 +234,12 @@ export class Dispatcher {
     this.notifications.delete(key);
   }
 
-  stop(): void {
+  async stop(): Promise<void> {
     this.stopped = true;
-    this.native.stopEvents();
     this.closeChannels();
     this.ready = null;
     this.server = null;
+    await this.native.stopEvents();
   }
 
   private ensureLoop(): Promise<void> {
@@ -285,13 +289,21 @@ export class Dispatcher {
       case "adapterState":
         this.adapter.push(event.adapterState ?? "unknown");
         return;
-      case "scanResult":
-        if (event.scanResult != null) this.scan?.push(event.scanResult);
+      case "scanResult": {
+        const scan = this.scan;
+        if (scan !== null && event.scanResult != null && event.scanId === scan.id) {
+          scan.channel.push(event.scanResult);
+        }
         return;
-      case "scanEnded":
-        this.scan?.close();
-        this.scan = null;
+      }
+      case "scanEnded": {
+        const scan = this.scan;
+        if (scan !== null && event.scanId === scan.id) {
+          scan.channel.close();
+          this.scan = null;
+        }
         return;
+      }
       case "connected":
       case "disconnected":
         this.connections.push({ type: event.kind, id: event.deviceId ?? "" });
@@ -315,7 +327,7 @@ export class Dispatcher {
     this.adapter.closeAll();
     this.connections.closeAll();
     this.requestGroup.closeAll();
-    this.scan?.close();
+    this.scan?.channel.close();
     this.scan = null;
     for (const channel of this.notifications.values()) channel.close();
     this.notifications.clear();
@@ -325,7 +337,7 @@ export class Dispatcher {
     this.adapter.failAll(error);
     this.connections.failAll(error);
     this.requestGroup.failAll(error);
-    this.scan?.fail(error);
+    this.scan?.channel.fail(error);
     this.scan = null;
     for (const channel of this.notifications.values()) channel.fail(error);
     this.notifications.clear();

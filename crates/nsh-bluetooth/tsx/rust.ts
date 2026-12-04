@@ -189,7 +189,7 @@ class RustBackend implements CentralBackend, ServerBackend {
       startEvents: () => this.native.startEvents(),
       stopEvents: () => this.native.stopEvents(),
       nextEvent: () => this.native.nextEvent(),
-      startScan: (filter) => this.native.startScan(filter),
+      startScan: (scanId, filter) => this.native.startScan(scanId, filter),
       stopScan: () => this.native.stopScan(),
       subscribeCharacteristic: (id, characteristic) =>
         this.native.subscribeCharacteristic(id, characteristic as NativeCharacteristic),

@@ -123,6 +123,7 @@ jobs:
         working-directory: packages/nsh-bluetooth
         run: |
           set -o pipefail
+          npm ci
           nsh check
           nsh build 2>&1 | tee build.log
           if grep -i warn build.log | grep -v 'without a doc comment'; then
@@ -130,7 +131,6 @@ jobs:
             exit 1
           fi
           nsh test
-          npm ci
           npm run typecheck
           npm test
       - name: Check the demo

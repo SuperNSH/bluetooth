@@ -13,8 +13,10 @@ class Source implements DispatcherNative {
   private waiter: ((event: DispatcherEvent | null) => void) | null = null;
 
   readonly startEvents = vi.fn(async () => {});
-  readonly stopEvents = vi.fn();
-  readonly startScan = vi.fn(async (_filter: DispatcherScanFilter) => {});
+  readonly stopEvents = vi.fn(async () => {});
+  readonly startScan = vi.fn(
+    async (_scanId: number, _filter: DispatcherScanFilter) => {},
+  );
   readonly stopScan = vi.fn(async () => {});
   readonly subscribeCharacteristic = vi.fn(
     async (_id: string, _characteristic: DispatcherCharacteristic) => {},
@@ -66,6 +68,7 @@ describe("dispatcher", () => {
 
     source.push({
       kind: "scanResult",
+      scanId: 0,
       scanResult: {
         id: "watch",
         name: "Watch",
@@ -77,7 +80,10 @@ describe("dispatcher", () => {
 
     expect((await first(scans)).id).toBe("watch");
     expect(await first(connections)).toEqual({ type: "connected", id: "watch" });
-    expect(source.startScan).toHaveBeenCalledWith({ serviceUuids: ["180d"], deviceIds: [] });
+    expect(source.startScan).toHaveBeenCalledWith(0, {
+      serviceUuids: ["180d"],
+      deviceIds: [],
+    });
   });
 
   it("dispatcher_closes_channels_on_null", async () => {
@@ -97,6 +103,33 @@ describe("dispatcher", () => {
     expect(await requests[Symbol.asyncIterator]().next()).toEqual({
       value: undefined,
       done: true,
+    });
+  });
+
+  it("dispatcher_ignores_a_stale_scan_ended", async () => {
+    const source = new Source();
+    const dispatcher = new Dispatcher(source);
+    const firstScan = await dispatcher.startScan({});
+    source.push({ kind: "scanEnded", scanId: 0 });
+    expect(await firstScan[Symbol.asyncIterator]().next()).toEqual({
+      value: undefined,
+      done: true,
+    });
+
+    const secondScan = await dispatcher.startScan({});
+    source.push({ kind: "scanEnded", scanId: 0 });
+    source.push({
+      kind: "scanResult",
+      scanId: 1,
+      scanResult: {
+        id: "watch",
+        advertisement: { serviceUuids: [] },
+      },
+    });
+    expect((await first(secondScan)).id).toBe("watch");
+    expect(source.startScan).toHaveBeenLastCalledWith(1, {
+      serviceUuids: [],
+      deviceIds: [],
     });
   });
 

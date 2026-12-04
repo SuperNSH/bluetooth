@@ -108,6 +108,8 @@ pub struct NativeGattRequest {
 pub struct NativeBluetoothEvent {
     pub kind: String,
     #[prop(skip_none)]
+    pub scan_id: Option<u64>,
+    #[prop(skip_none)]
     pub adapter_state: Option<String>,
     #[prop(skip_none)]
     pub scan_result: Option<NativeScanResult>,
@@ -128,6 +130,7 @@ struct Events {
     queue: Mutex<VecDeque<NativeBluetoothEvent>>,
     changed: Notify,
     epoch: AtomicU64,
+    closed: AtomicBool,
 }
 
 impl Default for Events {
@@ -136,6 +139,7 @@ impl Default for Events {
             queue: Mutex::new(VecDeque::new()),
             changed: Notify::new(),
             epoch: AtomicU64::new(0),
+            closed: AtomicBool::new(false),
         }
     }
 }
@@ -146,12 +150,14 @@ impl Events {
     }
 
     fn push(&self, event: NativeBluetoothEvent) {
+        self.closed.store(false, Ordering::SeqCst);
         self.queue().push_back(event);
         self.changed.notify_waiters();
     }
 
     fn stop(&self) {
         self.queue().clear();
+        self.closed.store(true, Ordering::SeqCst);
         self.epoch.fetch_add(1, Ordering::SeqCst);
         self.changed.notify_waiters();
     }
@@ -167,6 +173,9 @@ impl Events {
             let queued = self.queue().pop_front();
             if let Some(event) = queued {
                 return Some(event);
+            }
+            if self.closed.load(Ordering::SeqCst) {
+                return None;
             }
             waiting.await;
         }
@@ -327,7 +336,7 @@ impl Inner {
         Ok(())
     }
 
-    async fn start_scan(&self, filter: ScanFilter) -> Result<(), JsError> {
+    async fn start_scan(&self, scan_id: u64, filter: ScanFilter) -> Result<(), JsError> {
         {
             let mut slot = self.scan.lock().unwrap_or_else(PoisonError::into_inner);
             if slot.as_ref().is_some_and(|pump| !pump.handle.is_finished()) {
@@ -345,13 +354,15 @@ impl Inner {
                     biased;
                     _ = &mut stopped => {
                         stream.stop().await;
-                        events.push(NativeBluetoothEvent::scan_ended());
+                        events.push(NativeBluetoothEvent::scan_ended(scan_id));
                         return;
                     }
                     result = stream.recv() => match result {
-                        Some(result) => events.push(NativeBluetoothEvent::scan_result(result)),
+                        Some(result) => {
+                            events.push(NativeBluetoothEvent::scan_result(scan_id, result));
+                        }
                         None => {
-                            events.push(NativeBluetoothEvent::scan_ended());
+                            events.push(NativeBluetoothEvent::scan_ended(scan_id));
                             return;
                         }
                     },
@@ -471,7 +482,7 @@ impl Inner {
         Ok(())
     }
 
-    fn stop_events(&self) {
+    async fn stop_events(&self) {
         self.events_started.store(false, Ordering::SeqCst);
         for handle in self
             .pumps
@@ -481,13 +492,14 @@ impl Inner {
         {
             handle.abort();
         }
-        if let Some(pump) = self
+        let pump = self
             .scan
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .take()
-        {
-            pump.handle.abort();
+            .take();
+        if let Some(pump) = pump {
+            let _ = pump.stop.send(());
+            let _ = pump.handle.await;
         }
         for (_, handle) in self
             .subscriptions
@@ -561,11 +573,12 @@ impl NativeBluetooth {
 
     pub async fn start_scan(
         this: Instance<Self>,
+        scan_id: u64,
         filter: Option<NativeScanFilter>,
     ) -> Result<(), JsError> {
         let inner = this.with(|native| native.inner.clone());
         inner
-            .start_scan(to_scan_filter(filter.unwrap_or_default())?)
+            .start_scan(scan_id, to_scan_filter(filter.unwrap_or_default())?)
             .await
     }
 
@@ -856,8 +869,9 @@ impl NativeBluetooth {
         Ok(events.next().await)
     }
 
-    pub fn stop_events(&mut self) {
-        self.inner.stop_events();
+    pub async fn stop_events(this: Instance<Self>) {
+        let inner = this.with(|native| native.inner.clone());
+        inner.stop_events().await;
     }
 
     pub async fn check_permission(this: Instance<Self>) -> Result<String, JsError> {
@@ -1120,17 +1134,19 @@ impl NativeBluetoothEvent {
         }
     }
 
-    fn scan_result(result: ScanResult) -> Self {
+    fn scan_result(scan_id: u64, result: ScanResult) -> Self {
         Self {
             kind: "scanResult".to_owned(),
+            scan_id: Some(scan_id),
             scan_result: Some(native_scan_result(result)),
             ..Self::empty()
         }
     }
 
-    fn scan_ended() -> Self {
+    fn scan_ended(scan_id: u64) -> Self {
         Self {
             kind: "scanEnded".to_owned(),
+            scan_id: Some(scan_id),
             ..Self::empty()
         }
     }
@@ -1171,6 +1187,7 @@ impl NativeBluetoothEvent {
     fn empty() -> Self {
         Self {
             kind: String::new(),
+            scan_id: None,
             adapter_state: None,
             scan_result: None,
             device_id: None,
@@ -1320,12 +1337,14 @@ mod tests {
         assert_eq!(state.adapter_state.as_deref(), Some("on"));
         assert!(state.scan_result.is_none());
 
-        let scan = NativeBluetoothEvent::scan_result(scan_result("watch"));
+        let scan = NativeBluetoothEvent::scan_result(7, scan_result("watch"));
         assert_eq!(scan.kind, "scanResult");
+        assert_eq!(scan.scan_id, Some(7));
         assert_eq!(scan.scan_result.unwrap().id, "watch");
 
-        let ended = NativeBluetoothEvent::scan_ended();
+        let ended = NativeBluetoothEvent::scan_ended(7);
         assert_eq!(ended.kind, "scanEnded");
+        assert_eq!(ended.scan_id, Some(7));
         assert!(ended.scan_result.is_none());
 
         let connected =
@@ -1392,6 +1411,14 @@ mod tests {
         assert!(reader.await.unwrap().is_none());
         events.push(event("fresh"));
         assert_eq!(events.next().await.unwrap().kind, "fresh");
+    }
+
+    #[tokio::test]
+    async fn a_stop_before_a_read_returns_none_without_waiting() {
+        let events = Events::default();
+        events.stop();
+        let answer = tokio::time::timeout(Duration::from_millis(50), events.next()).await;
+        assert!(matches!(answer, Ok(None)));
     }
 
     #[test]
@@ -1505,7 +1532,7 @@ mod tests {
             .unwrap();
         assert_eq!(event.kind, "adapterState");
         assert_eq!(event.adapter_state.as_deref(), Some("poweredOff"));
-        inner.stop_events();
+        inner.stop_events().await;
     }
 
     #[tokio::test]
@@ -1519,13 +1546,14 @@ mod tests {
             }),
             Arc::new(|| Err(BluetoothError::new(ErrorKind::Unsupported))),
         );
-        inner.start_scan(ScanFilter::default()).await.unwrap();
+        inner.start_scan(7, ScanFilter::default()).await.unwrap();
         fake.add_scanned_device(scan_result("watch"));
         let event = tokio::time::timeout(Duration::from_secs(1), inner.events.next())
             .await
             .unwrap()
             .unwrap();
         assert_eq!(event.kind, "scanResult");
+        assert_eq!(event.scan_id, Some(7));
         assert_eq!(event.scan_result.unwrap().id, "watch");
         inner.stop_scan().await.unwrap();
         let ended = tokio::time::timeout(Duration::from_secs(1), inner.events.next())
@@ -1533,7 +1561,27 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(ended.kind, "scanEnded");
-        assert!(inner.start_scan(ScanFilter::default()).await.is_ok());
+        assert_eq!(ended.scan_id, Some(7));
+        assert!(inner.start_scan(8, ScanFilter::default()).await.is_ok());
+        inner.stop_scan().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stop_events_stops_an_active_scan_and_ends_the_queue() {
+        let fake = BluetoothFake::new();
+        let inner = Inner::new(
+            fake_permissions(),
+            Arc::new({
+                let fake = fake.clone();
+                move || Central::new(fake.clone())
+            }),
+            Arc::new(|| Err(BluetoothError::new(ErrorKind::Unsupported))),
+        );
+        inner.start_scan(11, ScanFilter::default()).await.unwrap();
+        inner.stop_events().await;
+        let answer = tokio::time::timeout(Duration::from_millis(50), inner.events.next()).await;
+        assert!(matches!(answer, Ok(None)));
+        assert!(inner.start_scan(12, ScanFilter::default()).await.is_ok());
         inner.stop_scan().await.unwrap();
     }
 
@@ -1588,7 +1636,7 @@ mod tests {
                 .unwrap_or_else(PoisonError::into_inner)
                 .is_empty()
         );
-        inner.stop_events();
+        inner.stop_events().await;
     }
 
     #[test]
