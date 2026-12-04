@@ -1,6 +1,6 @@
 {
   "name": "nsh-bluetooth",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "BLE central and peripheral roles for Native Shell TSX apps, mirroring the Rust crate",
   "license": "MIT",
   "type": "module",
