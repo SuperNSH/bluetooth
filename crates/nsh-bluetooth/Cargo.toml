@@ -7,12 +7,34 @@ license.workspace = true
 repository.workspace = true
 readme = "../../README.md"
 keywords = ["nsh", "bluetooth", "ble", "gatt", "peripheral"]
+include = ["/Cargo.toml", "/nsh.json", "/src/**", "/tsx/**"]
+
+[package.metadata.nsh.ios.infoPlist]
+NSBluetoothAlwaysUsageDescription = "The app uses Bluetooth to find and connect to nearby devices."
+NSBluetoothPeripheralUsageDescription = "The app uses Bluetooth to advertise and serve nearby devices."
+
+[package.metadata.nsh.macos.infoPlist]
+NSBluetoothAlwaysUsageDescription = "The app uses Bluetooth to find and connect to nearby devices."
+
+[package.metadata.nsh.macos.entitlements]
+"com.apple.security.device.bluetooth" = true
+
+[package.metadata.nsh.android]
+permissions = [
+    "android.permission.BLUETOOTH",
+    "android.permission.BLUETOOTH_ADMIN",
+    "android.permission.BLUETOOTH_SCAN",
+    "android.permission.BLUETOOTH_CONNECT",
+    "android.permission.BLUETOOTH_ADVERTISE",
+]
 
 [lib]
 name = "nsh_bluetooth"
 path = "src/lib.rs"
 
 [dependencies]
+nsh-core = "0.8.0"
+nsh-permissions = "0.2"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", default-features = false, features = [
     "sync",

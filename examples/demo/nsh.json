@@ -1,0 +1,11 @@
+{
+  "name": "Bluetooth demo",
+  "id": "dev.supernsh.bluetooth.demo",
+  "version": "0.1.0",
+  "build": 1,
+  "entry": "App.tsx",
+  "capabilities": {},
+  "dependencies": {
+    "nsh-bluetooth": { "path": "../../crates/nsh-bluetooth" }
+  }
+}

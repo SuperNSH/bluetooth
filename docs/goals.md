@@ -10,23 +10,29 @@ Three surfaces, behind the crate's own `CentralBackend` and `ServerBackend` trai
 
 Each platform bridge implements what its platform supports. A call a platform cannot serve resolves `ERR_BLUETOOTH_UNSUPPORTED`. No call panics and no call hangs.
 
+The NSH 0.8 module adds one more surface on top of those traits:
+
+- `NativeBluetooth` (`#[class]`, registered as `nsh-bluetooth/native`): the bridge TSX uses. `Central` and `Server` are constructed lazily only after `nsh-permissions` authorizes Bluetooth; `checkPermission` never prompts and `requestPermission` is the explicit prompt. Adapter, connection, scan, notification and GATT-request events cross the bridge through one tagged queue; TS reads them with one dispatcher and fans them out to the API's independent async iterables. `stopEvents` clears the queue and resolves a waiting `nextEvent` with `null`.
+
 ## Acceptance criteria
 
-Four gates, all on GitHub Actions, never on a developer machine (AGENTS.md):
+The gates run on GitHub Actions, never on a developer machine (AGENTS.md):
 
 1. `cargo fmt --all -- --check`
 2. `cargo clippy --all-targets -- -D warnings`
 3. `cargo test --all-targets`, on ubuntu, macos and windows runners
-4. the TypeScript typecheck and the TypeScript tests in `packages/nsh-bluetooth`
+4. `scripts/publish-crates.sh verify` and `scripts/check-nsh-add.sh`
+5. `nsh check`, `nsh build` and `nsh test` in `packages/nsh-bluetooth`, plus `npm ci`, `npm run typecheck` and `npm test`
+6. the demo packages on the nine-target matrix on master
 
-CI also cross-checks the iOS, Android and wasm targets, so every bridge typechecks on every host (decisions.md #9 and #10).
+CI also cross-checks the iOS device and simulator, Android, wasm, Windows GNU and Linux targets, so every bridge and the native module typecheck on every host (decisions.md #9 and #10).
 
 Two rules cut across the gates:
 
 - Every edge case in the table below has its named test in BOTH languages: a Rust integration test `fn` in `crates/nsh-bluetooth/tests/` and a TypeScript `it("...")` in `packages/nsh-bluetooth/tests/`, under the same name.
 - Every call resolves exactly once: success, a coded error, or a cancel. It never hangs, and a platform answer that arrives after the call resolved is dropped.
 
-No CI runner has a Bluetooth radio. Every test runs through the fake backend (`fail_next`, `inject_notification`, `simulate_disconnect` and friends), on every runner, in both languages.
+No CI runner has a Bluetooth radio. Every test runs through the fake backend (`fail_next`, `inject_notification`, `simulate_disconnect` and friends), on every runner, in both languages. The package `nsh test` app uses the memory backend and never imports `nsh-bluetooth/native`.
 
 ## Error model
 
@@ -125,4 +131,6 @@ Each case maps to one canonical test name, identical across languages: a Rust in
 
 - No device tests on developer machines. GitHub CI compiles and tests everything; no emulator or simulator is started locally (AGENTS.md).
 - The web has no background scan and no peripheral role. Web Bluetooth needs a user gesture to pick a device and offers no GATT server, so the web bridge is central-only and foreground-only.
-- No NSH host glue yet. NSH (0.4.0 through 0.6.0) has no Bluetooth host feature to register with (decisions.md #3); the `native_module!` bridge lands when NSH ships one.
+- No Android host bridge. NSH 0.8.0/0.8.1 do not ship `dev.supernsh.nsh.BluetoothBridge`, so Android runtime reports `ERR_BLUETOOTH_UNSUPPORTED`; packaging and compilation still pass (decisions.md #15).
+- No real hardware tests. Prompts, scans, connects and notifications are not exercised against a real radio or a device permission dialog. Compile checks, scripted tests and pure state-machine/mapping tests are the evidence.
+- No `neverForLocation` or `maxSdkVersion` metadata. `nsh-cli` 0.8.0 cannot write those attributes, so Android 11-and-older scanning needs app-level location permission/services (decisions.md #15).
