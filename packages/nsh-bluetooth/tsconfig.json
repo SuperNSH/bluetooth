@@ -1,13 +1,9 @@
 {
+  "extends": "./.nsh/tsconfig.json",
   "compilerOptions": {
-    "strict": true,
     "noUncheckedIndexedAccess": true,
     "noUnusedLocals": true,
-    "target": "ES2022",
-    "module": "NodeNext",
-    "moduleResolution": "NodeNext",
-    "verbatimModuleSyntax": true,
-    "lib": ["ES2022", "DOM"]
+    "verbatimModuleSyntax": true
   },
-  "include": ["src/**/*.ts", "tests/**/*.ts"]
+  "include": ["App.tsx", "src/**/*.ts", "tests/**/*.ts", "tests/**/*.tsx"]
 }
