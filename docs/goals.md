@@ -27,6 +27,8 @@ The gates run on GitHub Actions, never on a developer machine (AGENTS.md):
 
 CI also cross-checks the iOS device and simulator, Android, wasm, Windows GNU and Linux targets, so every bridge and the native module typecheck on every host (decisions.md #9 and #10).
 
+Run [47438324326](https://github.com/SuperNSH/bluetooth/actions/runs/47438324326) on 2026-12-05 at `cc8b554` passed all 12 executed checks on the 0.2.0 tree: format, rust on ubuntu, macos and windows, package, typescript and the six cross-target checks. The demo matrix is skipped on pull requests and runs on `master`.
+
 Two rules cut across the gates:
 
 - Every edge case in the table below has its named test in BOTH languages: a Rust integration test `fn` in `crates/nsh-bluetooth/tests/` and a TypeScript `it("...")` in `packages/nsh-bluetooth/tests/`, under the same name.

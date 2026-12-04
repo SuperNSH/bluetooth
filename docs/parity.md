@@ -1,6 +1,6 @@
 # Parity
 
-How the two reference libraries map onto this crate. The mapping is the target both halves implement; a row is not a claim that it is implemented today. What exists is what the README's Status section says CI runs, and a behavior named in a row is proven only by the test that names it (docs/goals.md).
+How the two reference libraries map onto this crate. The mapping is the target both halves implement; a row is not a claim that it is implemented today. What exists is what the README's Status section says CI runs, and a behavior named in a row is proven only by the test that names it (docs/goals.md). The current surface is the one green run [47438324326](https://github.com/SuperNSH/bluetooth/actions/runs/47438324326) on 2026-12-05 covered at `cc8b554`.
 
 Names read on 2026-11-09 from the clones in `.refs/` (decisions.md #1): flutter_blue_plus `1e3bd09`, public surface in `packages/flutter_blue_plus/lib/src/flutter_blue_plus.dart`, `bluetooth_device.dart`, `bluetooth_characteristic.dart`, `bluetooth_service.dart`, `bluetooth_descriptor.dart` and `bluetooth_events.dart`; react-native-ble-plx `92a496d`, public types in `src/index.d.ts`, behavior in `src/BleManager.js`, error codes in `src/BleError.js`.
 

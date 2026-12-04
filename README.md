@@ -49,7 +49,7 @@ CI (`.github/workflows/ci.yml`) runs on every push:
 
 ## Verification
 
-All 30 edge cases in [docs/goals.md](docs/goals.md) have a test of the same name in both languages, and both halves carry the same 35 error codes. The last published baseline, run [43992213910](https://github.com/SuperNSH/bluetooth/actions/runs/43992213910) on `4624e7c`, covered the 0.1.0 tree. This branch adds the NSH 0.8 module, permissions, event pumps and packaging; its CI run is the acceptance gate and must be green before merge. The README does not claim a run ID for the new tree yet.
+All 30 edge cases in [docs/goals.md](docs/goals.md) have a test of the same name in both languages, and both halves carry the same 35 error codes. The 0.2.0 tree passed run [47438324326](https://github.com/SuperNSH/bluetooth/actions/runs/47438324326) on 2026-12-05 at `cc8b554`: all 12 executed checks were green — format, rust on ubuntu, macos and windows, package, typescript and the six cross-target checks. The demo matrix was skipped because it was a pull-request run; it runs on `master`. The previous published baseline, run [43992213910](https://github.com/SuperNSH/bluetooth/actions/runs/43992213910) on `4624e7c`, covered the 0.1.0 tree.
 
 Local commands are for iteration only. They are not acceptance evidence; this repo's rule is that CI compiles and tests everything.
 
