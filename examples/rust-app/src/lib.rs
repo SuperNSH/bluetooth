@@ -34,13 +34,13 @@ pub fn screen(central: Central) -> impl IntoElement {
         move || {
             let central = central.clone();
             owner.run(|| {
-                let _ = spawn(async move {
+                drop(spawn(async move {
                     let text = match central.state().await {
                         Ok(state) => format!("adapter={}", state_label(state)),
                         Err(error) => format!("failed {}", error.code()),
                     };
                     status.set(text);
-                });
+                }));
             });
         }
     };

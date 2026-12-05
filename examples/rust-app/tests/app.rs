@@ -1,4 +1,4 @@
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 
 use nsh_bluetooth::{AdapterState, Central, FakeBackend};
@@ -6,10 +6,10 @@ use nsh_core::prelude::*;
 use nsh_engine::{Clock, EngineConfig, Root};
 use nsh_testing::Headless;
 
-static FAKE: OnceLock<FakeBackend> = OnceLock::new();
+static FAKE: OnceLock<Arc<FakeBackend>> = OnceLock::new();
 
-fn fake() -> FakeBackend {
-    FAKE.get_or_init(FakeBackend::new).clone()
+fn fake() -> Arc<FakeBackend> {
+    Arc::clone(FAKE.get_or_init(FakeBackend::new))
 }
 
 #[component]
@@ -30,7 +30,7 @@ fn adapter_state_renders_and_refreshes_with_fake_backend() -> Result<(), String>
     app.wait_for("adapter=on")?;
 
     backend.set_adapter_state(AdapterState::PoweredOff);
-    app.press("id:refresh").map_err(|e| e.to_string())?;
+    app.press("id:refresh")?;
     app.wait_for("adapter=powered_off")?;
     Ok(())
 }
