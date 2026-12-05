@@ -568,12 +568,20 @@ mod native {
 
     static CALLBACKS_REGISTERED: AtomicBool = AtomicBool::new(false);
 
-    fn register_callbacks(env: &mut Env<'_>, class: &JClass<'_>) -> Result<(), BluetoothError> {
+    fn register_callbacks(
+        env: &mut Env<'_>,
+        class: &JClass<'_>,
+        application: &JObject<'_>,
+    ) -> Result<(), BluetoothError> {
         if CALLBACKS_REGISTERED.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let call =
-            env.call_static_method(class, jni_str!("registerCallbacks"), jni_sig!("()I"), &[]);
+        let call = env.call_static_method(
+            class,
+            jni_str!("registerCallbacks"),
+            jni_sig!("(Landroid/content/Context;)I"),
+            &[JValue::Object(application)],
+        );
         check_status(int_call(env, call)?)?;
         CALLBACKS_REGISTERED.store(true, Ordering::Relaxed);
         Ok(())
@@ -685,7 +693,7 @@ mod native {
             // SAFETY: the jobject is owned by ndk-context (never deleted here; the wrapper
             let application = unsafe { JObject::from_raw(env, context_raw as *mut _) };
             let class = bridge_class(env, &application)?;
-            register_callbacks(env, &class)?;
+            register_callbacks(env, &class, &application)?;
             work(env, &class)
         })
     }

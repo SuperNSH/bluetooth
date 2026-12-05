@@ -7,7 +7,7 @@ license.workspace = true
 repository.workspace = true
 readme = "../../README.md"
 keywords = ["nsh", "bluetooth", "ble", "gatt", "peripheral"]
-include = ["/Cargo.toml", "/nsh.json", "/src/**", "/tsx/**"]
+include = ["/Cargo.toml", "/nsh.json", "/android/nsh-bluetooth.jar", "/android/src/**", "/src/**", "/tsx/**"]
 
 [package.metadata.nsh.ios.infoPlist]
 NSBluetoothAlwaysUsageDescription = "The app uses Bluetooth to find and connect to nearby devices."
@@ -20,6 +20,7 @@ NSBluetoothAlwaysUsageDescription = "The app uses Bluetooth to find and connect 
 "com.apple.security.device.bluetooth" = true
 
 [package.metadata.nsh.android]
+libraries = ["android/nsh-bluetooth.jar"]
 permissions = [
     "android.permission.BLUETOOTH",
     "android.permission.BLUETOOTH_ADMIN",
