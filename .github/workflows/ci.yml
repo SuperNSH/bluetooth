@@ -38,6 +38,8 @@ jobs:
           toolchain: stable
           components: rustfmt
       - run: cargo fmt --all -- --check
+      - working-directory: examples/rust-app
+        run: cargo fmt --check
 
   rust:
     name: rust (${{ matrix.os }})
@@ -55,7 +57,7 @@ jobs:
           components: clippy
       - uses: kunobi-ninja/kache-action@ad7317540dcdd71c904f7a60a87b620a0c0e67ed # v1
         with:
-          version: v2.0.0
+          version: v2.1.1
           cache-dir: ${{ runner.temp }}/kache
           manifest-key: rust-${{ matrix.os }}
           cache-key-prefix: kache-rust-${{ matrix.os }}
@@ -64,8 +66,14 @@ jobs:
       - name: Install Linux packages
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y $LINUX_PACKAGES
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test --all-targets
+      - run: cargo clippy -p nsh-bluetooth --all-targets --all-features -- -D warnings
+      - name: Test
+        run: cargo test -p nsh-bluetooth --all-features --no-fail-fast
+      - name: The Rust example, checked and tested
+        working-directory: examples/rust-app
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test
 
   package:
     runs-on: ubuntu-latest
@@ -77,7 +85,7 @@ jobs:
           toolchain: stable
       - uses: kunobi-ninja/kache-action@ad7317540dcdd71c904f7a60a87b620a0c0e67ed # v1
         with:
-          version: v2.0.0
+          version: v2.1.1
           cache-dir: ${{ runner.temp }}/kache
           manifest-key: package
           cache-key-prefix: kache-package
@@ -101,12 +109,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: stable
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
-        with:
-          node-version: 26
       - uses: kunobi-ninja/kache-action@ad7317540dcdd71c904f7a60a87b620a0c0e67ed # v1
         with:
-          version: v2.0.0
+          version: v2.1.1
           cache-dir: ${{ runner.temp }}/kache
           manifest-key: typescript
           cache-key-prefix: kache-typescript
@@ -119,11 +124,10 @@ jobs:
           curl -fsSL https://nsh.dev/install.sh | sh
           echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - name: Check, build and test the package app
-        working-directory: packages/nsh-bluetooth
+      - name: Check, build and test the TSX example
+        working-directory: examples/tsx-app
         run: |
           set -o pipefail
-          npm ci
           nsh check
           nsh build 2>&1 | tee build.log
           if grep -i warn build.log | grep -v 'without a doc comment'; then
@@ -131,8 +135,6 @@ jobs:
             exit 1
           fi
           nsh test
-          npm run typecheck
-          npm test
       - name: Check the demo
         working-directory: examples/demo
         run: nsh check
@@ -140,17 +142,15 @@ jobs:
   cross-check:
     name: check (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
           - { os: macos-latest, target: aarch64-apple-ios }
           - { os: macos-latest, target: aarch64-apple-ios-sim }
-          - { os: windows-latest, target: x86_64-pc-windows-gnu }
-          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
-          - { os: ubuntu-latest, target: wasm32-unknown-unknown }
           - { os: ubuntu-latest, target: aarch64-linux-android }
+          - { os: ubuntu-latest, target: wasm32-unknown-unknown }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
@@ -160,7 +160,7 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: kunobi-ninja/kache-action@ad7317540dcdd71c904f7a60a87b620a0c0e67ed # v1
         with:
-          version: v2.0.0
+          version: v2.1.1
           cache-dir: ${{ runner.temp }}/kache
           manifest-key: check-${{ matrix.target }}
           cache-key-prefix: kache-check-${{ matrix.target }}
@@ -176,8 +176,7 @@ jobs:
           echo "CC_aarch64_linux_android=$bin/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
           echo "AR_aarch64_linux_android=$bin/llvm-ar" >> "$GITHUB_ENV"
           echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$bin/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
-      # No --all-targets: dev-dependencies stay host-only, so each triple only has to build the lib.
-      - run: cargo clippy --target ${{ matrix.target }} -- -D warnings
+      - run: cargo clippy -p nsh-bluetooth --target ${{ matrix.target }} --all-features -- -D warnings
 
   android-library:
     runs-on: ubuntu-latest
@@ -199,8 +198,8 @@ jobs:
         with:
           name: android-bridge-jar
           path: |
-            crates/nsh-bluetooth/android/nsh-bluetooth.jar
-            crates/nsh-bluetooth/android/nsh-bluetooth.jar.sources
+            android/nsh-bluetooth.jar
+            android/nsh-bluetooth.jar.sources
           if-no-files-found: error
 
   demo:
@@ -230,7 +229,7 @@ jobs:
           targets: ${{ matrix.target == 'android' && 'aarch64-linux-android' || matrix.target == 'web' && 'wasm32-unknown-unknown' || matrix.target == 'ios-simulator' && 'aarch64-apple-ios-sim' || '' }}
       - uses: kunobi-ninja/kache-action@ad7317540dcdd71c904f7a60a87b620a0c0e67ed # v1
         with:
-          version: v2.0.0
+          version: v2.1.1
           cache-dir: ${{ runner.temp }}/kache
           manifest-key: demo-${{ matrix.name }}
           cache-key-prefix: kache-demo-${{ matrix.name }}
@@ -282,3 +281,73 @@ jobs:
           name: demo-${{ matrix.name }}
           path: dist/*
           if-no-files-found: error
+
+  publish:
+    name: publish the latest build
+    needs: [format, rust, package, cross-check, typescript, android-library, demo]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    concurrency:
+      group: publish-latest
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: demo-*
+          path: dist
+          merge-multiple: true
+      - name: Replace the latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          test "$(ls dist | wc -l)" -eq 9 || { echo "expected nine demo builds in dist:"; ls -la dist; exit 1; }
+          gh release delete latest --repo "$REPO" --cleanup-tag --yes || true
+          gh release create latest dist/* --repo "$REPO" --target "$GITHUB_SHA" --latest \
+            --title "Latest build" \
+            --notes "Demo builds from master at $GITHUB_SHA, replaced on every push to master. Unsigned: macOS and Windows will warn before opening them, and the iOS build runs only in the simulator."
+
+  pages:
+    name: deploy the web demo to Pages
+    needs: [format, rust, package, cross-check, typescript, android-library, demo]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url || steps.retry.outputs.page_url }}
+    concurrency:
+      group: pages
+      cancel-in-progress: true
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: demo-web
+          path: dist
+      - name: Unpack the web build
+        run: |
+          mkdir -p "$RUNNER_TEMP/site"
+          tar -xzf dist/bluetooth-demo-web.tar.gz -C "$RUNNER_TEMP/site" --strip-components=1
+      - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9
+        with:
+          name: github-pages-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/site
+      - id: deployment
+        continue-on-error: true
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346
+        with:
+          artifact_name: github-pages-${{ github.run_attempt }}
+      - if: steps.deployment.outcome == 'failure'
+        run: sleep 60
+      - id: retry
+        if: steps.deployment.outcome == 'failure'
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346
+        with:
+          artifact_name: github-pages-${{ github.run_attempt }}

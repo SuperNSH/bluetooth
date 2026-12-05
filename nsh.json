@@ -1,5 +1,5 @@
 {
-  "nsh": ">=0.8.0",
+  "nsh": ">=0.8.1",
   "exports": {
     "nsh-bluetooth": "tsx/index.ts",
     "nsh-bluetooth/rust": "tsx/rust.ts",

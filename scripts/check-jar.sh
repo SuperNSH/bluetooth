@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-JAR="$ROOT/crates/nsh-bluetooth/android/nsh-bluetooth.jar"
+JAR="$ROOT/android/nsh-bluetooth.jar"
 if [ ! -f "$JAR" ] || [ ! -f "$JAR.sources" ]; then
-  echo "crates/nsh-bluetooth/android/nsh-bluetooth.jar is missing. Run scripts/build-jar.sh." >&2
+  echo "android/nsh-bluetooth.jar is missing. Run scripts/build-jar.sh." >&2
   exit 1
 fi
 if [ "$("$ROOT/scripts/jar-sources.sh")" != "$(cat "$JAR.sources")" ]; then
-  echo "crates/nsh-bluetooth/android/nsh-bluetooth.jar is stale: its sources changed since it was built. Run scripts/build-jar.sh." >&2
+  echo "android/nsh-bluetooth.jar is stale: its sources changed since it was built. Run scripts/build-jar.sh." >&2
   exit 1
 fi
 WORK=$(mktemp -d)
@@ -22,8 +22,8 @@ cp "$WORK/committed.jar" "$JAR"
 cp "$WORK/committed.sources" "$JAR.sources"
 list() { (cd "$1" && find . -type f ! -path './META-INF/*' | sort); }
 if ! diff <(list "$WORK/a") <(list "$WORK/b") >/dev/null; then
-  echo "crates/nsh-bluetooth/android/nsh-bluetooth.jar is stale: its classes differ from the sources. Run scripts/build-jar.sh." >&2
+  echo "android/nsh-bluetooth.jar is stale: its classes differ from the sources. Run scripts/build-jar.sh." >&2
   diff <(list "$WORK/a") <(list "$WORK/b") || true
   exit 1
 fi
-echo "crates/nsh-bluetooth/android/nsh-bluetooth.jar matches its sources"
+echo "android/nsh-bluetooth.jar matches its sources"
