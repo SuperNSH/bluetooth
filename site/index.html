@@ -20,8 +20,8 @@
 <main>
   <h1>nsh-bluetooth</h1>
   <p>BLE central and peripheral roles for NSH apps.</p>
-  <p><strong>Status: scaffold.</strong> No implementation yet. This page is a status page, not a demo.</p>
-  <p class="muted">Planned approach and edge cases: <a href="https://github.com/SuperNSH/bluetooth/blob/master/docs/brief.md">docs/brief.md</a>.</p>
+  <p><strong>Status: 0.2.0 released; NSH 0.8 native module implemented.</strong> The module registers <code>NativeBluetooth</code>, gates the radio through <code>nsh-permissions</code> 0.2 (<code>checkPermission</code> never prompts; <code>requestPermission</code> is the explicit prompt), and bridges native adapter, scan, connection, GATT and advertising events to one TypeScript dispatcher. Named tests in both languages and the demo packages for all nine targets passed <a href="https://github.com/SuperNSH/bluetooth/actions/runs/47450745389">a green CI run on master</a> (21 jobs, 9 demos). No CI runner has a Bluetooth radio, so no bridge has run against real hardware. On Android, NSH 0.8.x does not ship the <code>dev.supernsh.nsh.BluetoothBridge</code> host class, so radio calls report <code>ERR_BLUETOOTH_UNSUPPORTED</code> until the host lands. Published on crates.io as <a href="https://crates.io/crates/nsh-bluetooth/0.2.0">nsh-bluetooth 0.2.0</a>.</p>
+  <p class="muted">Approach and edge cases: <a href="https://github.com/SuperNSH/bluetooth/blob/master/docs/brief.md">docs/brief.md</a>.</p>
   <p class="muted">Feature status: <a href="https://github.com/SuperNSH/bluetooth/blob/master/docs/parity.md">docs/parity.md</a>.</p>
   <p class="muted">Source: <a href="https://github.com/SuperNSH/bluetooth">SuperNSH/bluetooth</a>.</p>
 </main>
