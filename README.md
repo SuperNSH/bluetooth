@@ -1,83 +1,165 @@
 # nsh-bluetooth
 
-BLE central and peripheral roles for NSH apps.
+BLE central and peripheral roles for [Native Shell](https://nsh.dev) apps, in Rust and TSX: adapter state, scanning, connections, GATT client and server, advertising, and notifications. The native backends are CoreBluetooth on Apple, a packaged Android bridge, WinRT on Windows, BlueZ on Linux, and Web Bluetooth in the browser.
 
-Part of the Native Shell (NSH) capability set. Same layout as the other SuperNSH repos: a Rust crate, docs in `docs/`, CI on GitHub Actions, and a web status page on GitHub Pages at https://supernsh.github.io/bluetooth/.
+What it does:
+
+- **Central:** reads adapter state, scans with service and device filters, lists system devices, and streams connection events.
+- **Device:** discovers services, characteristics and descriptors, then reads, writes, subscribes, requests an MTU and reads RSSI.
+- **Server:** registers services, advertises, sets characteristic values, notifies subscribers and streams GATT requests.
+- **Native module:** gates the radio through `nsh-permissions`, keeps one tagged event queue, and fans events out to independent TSX async iterables.
+
+`docs/parity.md` maps flutter_blue_plus and react-native-ble-plx onto this API. `docs/goals.md` is the contract, `docs/decisions.md` records the choices, and `docs/brief.md` holds the background research.
 
 ## Install
 
-As a normal crate:
+In the app's directory:
 
 ```sh
-cargo add nsh-bluetooth
+nsh add nsh-bluetooth
 ```
 
-As an NSH module, add the crate's package path (or the published version) to the app's `nsh.json`:
+Needs NSH 0.8.1 or later. The TSX imports are `nsh-bluetooth`, `nsh-bluetooth/rust` and `nsh-bluetooth/memory`. The native class is registered as `nsh-bluetooth/native`.
 
-```json
-"dependencies": {
-  "nsh-bluetooth": { "path": "../nsh-bluetooth/crates/nsh-bluetooth" }
+## Try the demo
+
+The demo in `examples/demo` requests Bluetooth permission, scans for devices, connects to the first one it sees, discovers services, and shows connection and notification events. Open it on the web at https://supernsh.github.io/bluetooth/, or download a build of the latest `master`:
+
+| Platform | Download |
+|---|---|
+| macOS (Apple silicon) | [bluetooth-demo-macos-arm64.zip](https://github.com/SuperNSH/bluetooth/releases/latest/download/bluetooth-demo-macos-arm64.zip) |
+| macOS (Intel) | [bluetooth-demo-macos-x86_64.zip](https://github.com/SuperNSH/bluetooth/releases/latest/download/bluetooth-demo-macos-x86_64.zip) |
+| Linux x86_64 | [bluetooth-demo-linux-x86_64.tar.gz](https://github.com/SuperNSH/bluetooth/releases/latest/download/bluetooth-demo-linux-x86_64.tar.gz) |
+| Linux arm64 | [bluetooth-demo-linux-arm64.tar.gz](https://github.com/SuperNSH/bluetooth/releases/latest/download/bluetooth-demo-linux-arm64.tar.gz) |
+| Windows x86_64 | [bluetooth-demo-windows-x86_64.zip](https://github.com/SuperNSH/bluetooth/releases/latest/download/bluetooth-demo-windows-x86_64.zip) |
+| Windows arm64 | [bluetooth-demo-windows-arm64.zip](https://github.com/SuperNSH/bluetooth/releases/latest/download/bluetooth-demo-windows-arm64.zip) |
+| iOS simulator | [bluetooth-demo-ios-simulator.zip](https://github.com/SuperNSH/bluetooth/releases/latest/download/bluetooth-demo-ios-simulator.zip) |
+| Android (arm64) | [bluetooth-demo-android.apk](https://github.com/SuperNSH/bluetooth/releases/latest/download/bluetooth-demo-android.apk) |
+| Web (static site) | [bluetooth-demo-web.tar.gz](https://github.com/SuperNSH/bluetooth/releases/latest/download/bluetooth-demo-web.tar.gz) |
+
+The macOS builds are ad hoc signed, not notarized. Clear the quarantine flag before opening one: `xattr -dr com.apple.quarantine <the unzipped .app>`. The iOS build is an arm64 simulator build; install it with `xcrun simctl install booted <the unzipped .app>`.
+
+## Install and use it in Rust
+
+Add the crate to `Cargo.toml`:
+
+```toml
+[dependencies]
+nsh-bluetooth = "0.2"
+```
+
+```rust
+use nsh_bluetooth::{AdapterState, BluetoothError, Central, ScanFilter};
+
+async fn adapter_state(central: &Central) -> Result<AdapterState, BluetoothError> {
+    central.state().await
+}
+
+async fn scan(central: &Central) -> Result<(), BluetoothError> {
+    let mut stream = central.scan(ScanFilter::default()).await?;
+    while let Some(result) = stream.recv().await {
+        println!("{} {:?}", result.id.as_str(), result.rssi);
+        stream.stop().await;
+        break;
+    }
+    Ok(())
 }
 ```
 
-`"dependencies"` installs the module's TSX exports. `"rust"` only links an app's own crate and does not make `nsh-bluetooth` importable.
+`examples/rust-app` is a complete app with a headless test.
 
-The crate exports `nsh-bluetooth` (the pure API), `nsh-bluetooth/memory` (the fake backend) and `nsh-bluetooth/rust` (the native backend). The native class is registered as `nsh-bluetooth/native`.
+## Install and use it in TSX
 
-## Status
+After `nsh add nsh-bluetooth`, import the package. From a local checkout instead, add a path dependency in the app's `nsh.json`:
 
-The Rust crate and the TypeScript package share the same `ERR_BLUETOOTH_*` codes and behavior; the names match except one split [docs/parity.md](docs/parity.md) documents (Rust `read_characteristic` / `write_characteristic` / `subscribe_characteristic` vs TypeScript `device.read` / `device.write` / `device.subscribe`). The contract both halves implement is [docs/goals.md](docs/goals.md); the choices behind it are in [docs/decisions.md](docs/decisions.md).
+```json
+{
+  "dependencies": {
+    "nsh-bluetooth": { "path": "path/to/bluetooth" }
+  }
+}
+```
 
-The NSH 0.8 module adds:
+```tsx
+import { mount, Text, View } from "nsh";
+import { Central } from "nsh-bluetooth";
+import { NativeBluetooth } from "nsh-bluetooth/native";
+import { rustBackend } from "nsh-bluetooth/rust";
 
-- `NativeBluetooth`, a `#[class]` registered by `#[native_module("nsh-bluetooth/native")]`.
-- Lazy `Central` and `Server` construction. Neither CoreBluetooth object exists until the permission gate runs; `NativeBluetooth::new()` only stores empty state.
-- `checkPermission` (non-prompting) and `requestPermission`, backed by `nsh-permissions`. `requestPermission` is the explicit prompt; every first call that needs a radio asks through the same gate.
-- One native event queue with tagged `NativeBluetoothEvent` values (adapter state, scan result, scan ended, connected, disconnected, notification, GATT request) and a single TS dispatcher that fans events out to the API's independent async iterables.
-- The full method set from the plan: adapter, scan, connection, GATT client, GATT server, advertising, event pump and permission calls. See `nsh-bluetooth/native` generated declarations.
-- Crate metadata for iOS and macOS usage descriptions, the macOS Bluetooth entitlement, and Android Bluetooth permissions.
+const permissions = new NativeBluetooth();
+const central = new Central(rustBackend());
 
-CI (`.github/workflows/ci.yml`) runs on every push:
+async function start(): Promise<void> {
+  if ((await permissions.requestPermission()) !== "granted") return;
+  const stream = await central.scan({});
+  for await (const result of stream) {
+    console.log(result.id, result.rssi);
+    await stream.stop();
+    break;
+  }
+}
 
-- `cargo fmt --all -- --check`
-- `cargo clippy --all-targets -- -D warnings`
-- `cargo test --all-targets` on ubuntu, macos and windows
-- `scripts/publish-crates.sh verify` and `scripts/check-nsh-add.sh`
-- cross-check clippy for iOS device, iOS simulator, Android, wasm, Windows GNU and Linux
-- `nsh check`, `nsh build`, `nsh test`, `npm ci`, `npm run typecheck` and `npm test` in `packages/nsh-bluetooth`
-- the demo matrix (macOS arm64/x86_64, Linux x86_64/arm64, Windows x86_64/arm64, iOS simulator, Android, web) on master
+function App() {
+  return (
+    <View class="flex-1 p-4">
+      <Text role="button" onPress={start}>Scan</Text>
+    </View>
+  );
+}
 
-## Verification
+mount(App);
+```
 
-All 30 edge cases in [docs/goals.md](docs/goals.md) have a test of the same name in both languages, and both halves carry the same 35 error codes. The 0.2.0 tree passed run [47438324326](https://github.com/SuperNSH/bluetooth/actions/runs/47438324326) on 2026-12-05 at `cc8b554`: all 12 executed checks were green — format, rust on ubuntu, macos and windows, package, typescript and the six cross-target checks. The demo matrix was skipped because it was a pull-request run; it runs on `master`. The previous published baseline, run [43992213910](https://github.com/SuperNSH/bluetooth/actions/runs/43992213910) on `4624e7c`, covered the 0.1.0 tree.
+`examples/demo` is a complete app: it requests permission, scans, connects, discovers services and subscribes to a notification. `examples/tsx-app` holds the TSX example and the test suite. `nsh-bluetooth/memory` provides the in-process backend those tests use.
 
-Local commands are for iteration only. They are not acceptance evidence; this repo's rule is that CI compiles and tests everything.
+## Platforms
+
+| Platform | Central | Peripheral | Backend | Status |
+|---|---|---|---|---|
+| iOS, macOS | yes | yes | CoreBluetooth through `objc2-core-bluetooth` | Builds in CI; no radio in CI |
+| Android | yes | yes | `dev.supernsh.nsh.BluetoothBridge` JAR, packaged by `android.libraries` | Builds and packages in CI; not exercised on hardware |
+| Windows | yes | yes | WinRT through `windows` | Builds and tests in CI with the fake backend |
+| Linux | yes | yes | BlueZ through `bluer` | Builds in CI; no radio in CI |
+| Web | yes | no | Web Bluetooth through `wasm-bindgen` | Builds in CI; the browser needs a user gesture and has no GATT server |
 
 ## Limits
 
-- **No real radio.** No CI runner has Bluetooth hardware. Tests use the fake backend in both languages. The Apple, Android, Windows, Linux and web bridges are compiled and clippy-checked, not exercised against a real stack.
-- **Android host bridge.** The Android backend asks the host for `dev.supernsh.nsh.BluetoothBridge`. NSH 0.8.0 and 0.8.1 do not ship that class, so an app on Android packages and launches but reports `ERR_BLUETOOTH_UNSUPPORTED` when it touches the radio. This is a host limitation, not a permission or packaging failure.
-- **Android 11 and older scanning.** `nsh-cli` 0.8.0 writes bare `<uses-permission>` entries and cannot add `android:usesPermissionFlags="neverForLocation"` or a `maxSdkVersion`. If the app supports Android 11 or older, it must also declare and obtain location permission/services for scans; Android 12+ uses the three Bluetooth runtime permissions declared by the crate.
-- **Desktop and web permissions.** `checkPermission` follows `nsh-permissions`: Windows, Linux and web have no Bluetooth permission, so it rejects `ERR_BLUETOOTH_UNSUPPORTED`. The permission gate itself is skipped on those platforms, as it is for the native module's radio calls.
-- **State-change and discovery-only codes.** `ERR_BLUETOOTH_STATE_CHANGE_FAILED`, `ERR_BLUETOOTH_CHARACTERISTICS_NOT_DISCOVERED` and `ERR_BLUETOOTH_DESCRIPTORS_NOT_DISCOVERED` exist as codes but no call fires them today (docs/parity.md).
+- **No real radio in CI.** Every test uses the fake or memory backend. The platform bridges are compiled and clippy-checked, not exercised against a real adapter.
+- **Android bridge.** The `dev.supernsh.nsh.BluetoothBridge` JAR ships in the crate and NSH packages it into the APK. The Android path is compile- and package-checked; no runner has a Bluetooth radio, so it has not been run on a device.
+- **Android 11 and older scanning.** `nsh-cli` 0.8.1 writes bare `<uses-permission>` entries and cannot add `android:usesPermissionFlags="neverForLocation"` or a `maxSdkVersion`. An app that supports Android 11 or older must also declare and obtain location permission/services for scans; Android 12+ uses the three Bluetooth runtime permissions declared by the crate.
+- **Desktop and web permissions.** `checkPermission` follows `nsh-permissions`: Windows, Linux and web have no Bluetooth permission, so it rejects `ERR_BLUETOOTH_UNSUPPORTED`. The gate itself is skipped on those platforms.
+- **Reserved codes.** `ERR_BLUETOOTH_STATE_CHANGE_FAILED`, `ERR_BLUETOOTH_CHARACTERISTICS_NOT_DISCOVERED` and `ERR_BLUETOOTH_DESCRIPTORS_NOT_DISCOVERED` exist, but no call fires them today (`docs/parity.md`).
+- **Web has no background scan and no peripheral role.** Web Bluetooth requires a user gesture to choose a device.
+
+## What CI does
+
+CI runs on every push and pull request on GitHub's runners:
+
+- **Format:** `cargo fmt --check` for the root crate and `examples/rust-app`.
+- **Rust** on Ubuntu, macOS and Windows: Clippy with `-D warnings` over all targets and the test suite for `nsh-bluetooth` and `examples/rust-app`.
+- **Package:** `scripts/publish-crates.sh verify` and `scripts/check-nsh-add.sh`, which installs the packaged `.crate` into a fresh TSX app and checks the exports and generated native declarations.
+- **Cross-check** for iOS, the iOS simulator, Android and wasm: Clippy for each target, which compiles each bridge.
+- **TypeScript:** `nsh check`, `nsh build` with no warnings, and `nsh test` in `examples/tsx-app`, plus `nsh check` in `examples/demo`.
+- **Android library:** `scripts/check-jar.sh` verifies the committed bridge JAR matches `android/src/`.
+- **Demo**, on `master` only: the demo is packaged for macOS and Windows on both x86_64 and arm64, Linux on x86_64 and arm64, the iOS simulator, Android and the web, and the `latest` release is replaced with those nine builds.
+- **Pages**, on `master` only: the demo's web build is deployed to https://supernsh.github.io/bluetooth/.
+
+Every edge case in `docs/goals.md` has a Rust test in `tests/` and a TSX test in `examples/tsx-app/tests/` under the same name. Both halves carry the same 35 error codes.
 
 ## Layout
 
-- `crates/nsh-bluetooth/`: the Rust crate, the `#[native_module]` registration and the crate `tsx/` exports.
-- `packages/nsh-bluetooth/`: the TypeScript package that mirrors the crate, plus the memory-backed NSH test app.
-- `examples/demo/`: the NSH demo app; it requests permission, scans, connects, and shows connection and notification events.
-- `docs/goals.md`: the contract — goals, acceptance criteria, the error-code table, and the edge cases with their canonical test names.
-- `docs/decisions.md`: each choice and why.
-- `docs/parity.md`: API parity with flutter_blue_plus and react-native-ble-plx.
-- `docs/brief.md`: options and research notes from the bootstrap.
-- `site/`: static status page, published by `.github/workflows/pages.yml`.
+- `src/`: the Rust crate, the platform bridges and the `#[native_module]` registration.
+- `tsx/`: the TypeScript bindings, including the memory backend and the native dispatcher.
+- `tests/`: the Rust integration tests.
+- `examples/demo/`: the user-facing demo app.
+- `examples/tsx-app/`: the TSX example and its tests.
+- `examples/rust-app/`: the Rust example and its headless test.
+- `android/`: the Bluetooth bridge Java source and the committed JAR.
 
-## Checks
+## Development
 
-CI installs NSH and runs the Rust, package, cross-target and TypeScript gates. The memory-backed package app keeps `nsh test` off real hardware.
+Nothing builds on a developer's machine. Compile, test and package in CI, and read the results with `gh run`. `cargo fmt` is the only local command the repo expects.
 
-## Licence
+## License
 
-MIT. See [LICENSE](LICENSE).
-
-Repository: https://github.com/SuperNSH/bluetooth
+MIT, as in `LICENSE`.

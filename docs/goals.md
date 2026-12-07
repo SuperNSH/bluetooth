@@ -1,6 +1,6 @@
 # Goals
 
-BLE central and peripheral roles for NSH apps, in one Rust crate (`crates/nsh-bluetooth`) and one TypeScript package (`packages/nsh-bluetooth`) with identical error codes and identical behavior. Rust names are snake_case; TypeScript names are the same words in camelCase (`discover_services` / `discoverServices`), except one split docs/parity.md documents: the GATT calls are `read_characteristic` / `write_characteristic` / `subscribe_characteristic` in Rust and `device.read(uuid)` / `device.write(uuid, …)` / `device.subscribe(uuid)` in TypeScript. What one language does, the other does.
+BLE central and peripheral roles for NSH apps, in one Rust crate at the repository root (`src/`, `tests/`) and one TypeScript package (`tsx/`) with identical error codes and identical behavior. Rust names are snake_case; TypeScript names are the same words in camelCase (`discover_services` / `discoverServices`), except one split docs/parity.md documents: the GATT calls are `read_characteristic` / `write_characteristic` / `subscribe_characteristic` in Rust and `device.read(uuid)` / `device.write(uuid, …)` / `device.subscribe(uuid)` in TypeScript. What one language does, the other does.
 
 Three surfaces, behind the crate's own `CentralBackend` and `ServerBackend` traits (decisions.md #3 and #4):
 
@@ -18,23 +18,22 @@ The NSH 0.8 module adds one more surface on top of those traits:
 
 The gates run on GitHub Actions, never on a developer machine (AGENTS.md):
 
-1. `cargo fmt --all -- --check`
-2. `cargo clippy --all-targets -- -D warnings`
-3. `cargo test --all-targets`, on ubuntu, macos and windows runners
+1. `cargo fmt --all -- --check`, and `cargo fmt --check` in `examples/rust-app`
+2. `cargo clippy -p nsh-bluetooth --all-targets --all-features -- -D warnings`
+3. `cargo test -p nsh-bluetooth --all-features`, on ubuntu, macos and windows runners, plus the `examples/rust-app` clippy and tests
 4. `scripts/publish-crates.sh verify` and `scripts/check-nsh-add.sh`
-5. `nsh check`, `nsh build` and `nsh test` in `packages/nsh-bluetooth`, plus `npm ci`, `npm run typecheck` and `npm test`
-6. the demo packages on the nine-target matrix on master
+5. `nsh check`, `nsh build` with no warnings and `nsh test` in `examples/tsx-app`, plus `nsh check` in `examples/demo`
+6. `scripts/check-jar.sh`, which verifies the committed Android bridge JAR matches `android/src/`
+7. the demo packages on the nine-target matrix on master
 
-CI also cross-checks the iOS device and simulator, Android, wasm, Windows GNU and Linux targets, so every bridge and the native module typecheck on every host (decisions.md #9 and #10).
-
-Run [47438324326](https://github.com/SuperNSH/bluetooth/actions/runs/47438324326) on 2026-12-05 at `cc8b554` passed all 12 executed checks on the 0.2.0 tree: format, rust on ubuntu, macos and windows, package, typescript and the six cross-target checks. The demo matrix is skipped on pull requests and runs on `master`.
+CI also cross-checks the iOS device and simulator, Android and wasm targets, so every bridge and the native module typecheck on every host (decisions.md #9 and #10).
 
 Two rules cut across the gates:
 
-- Every edge case in the table below has its named test in BOTH languages: a Rust integration test `fn` in `crates/nsh-bluetooth/tests/` and a TypeScript `it("...")` in `packages/nsh-bluetooth/tests/`, under the same name.
+- Every edge case in the table below has its named test in BOTH languages: a Rust integration test `fn` in `tests/` and a TypeScript `test("...")` in `examples/tsx-app/tests/`, under the same name.
 - Every call resolves exactly once: success, a coded error, or a cancel. It never hangs, and a platform answer that arrives after the call resolved is dropped.
 
-No CI runner has a Bluetooth radio. Every test runs through the fake backend (`fail_next`, `inject_notification`, `simulate_disconnect` and friends), on every runner, in both languages. The package `nsh test` app uses the memory backend and never imports `nsh-bluetooth/native`.
+No CI runner has a Bluetooth radio. Every test runs through the fake backend (`fail_next`, `inject_notification`, `simulate_disconnect` and friends), on every runner, in both languages. The `nsh test` app uses the memory backend.
 
 ## Error model
 
@@ -94,7 +93,7 @@ TypeScript (the biometrics `errors.ts` pattern):
 
 ## Edge cases
 
-Each case maps to one canonical test name, identical across languages: a Rust integration test `fn` in `crates/nsh-bluetooth/tests/`, a TypeScript `it("...")` in `packages/nsh-bluetooth/tests/`. CI runs both on every push.
+Each case maps to one canonical test name, identical across languages: a Rust integration test `fn` in `tests/`, a TypeScript `test("...")` in `examples/tsx-app/tests/`. CI runs both on every push.
 
 | # | Case | Test name | Triggered by |
 |---|---|---|---|
@@ -133,6 +132,6 @@ Each case maps to one canonical test name, identical across languages: a Rust in
 
 - No device tests on developer machines. GitHub CI compiles and tests everything; no emulator or simulator is started locally (AGENTS.md).
 - The web has no background scan and no peripheral role. Web Bluetooth needs a user gesture to pick a device and offers no GATT server, so the web bridge is central-only and foreground-only.
-- No Android host bridge. NSH 0.8.0/0.8.1 do not ship `dev.supernsh.nsh.BluetoothBridge`, so Android runtime reports `ERR_BLUETOOTH_UNSUPPORTED`; packaging and compilation still pass (decisions.md #15).
+- The Android bridge is compiled and packaged, not exercised on hardware. `dev.supernsh.nsh.BluetoothBridge` ships as `android/nsh-bluetooth.jar` and NSH packages it through `android.libraries`; no CI runner has a Bluetooth radio (decisions.md #15).
 - No real hardware tests. Prompts, scans, connects and notifications are not exercised against a real radio or a device permission dialog. Compile checks, scripted tests and pure state-machine/mapping tests are the evidence.
-- No `neverForLocation` or `maxSdkVersion` metadata. `nsh-cli` 0.8.0 cannot write those attributes, so Android 11-and-older scanning needs app-level location permission/services (decisions.md #15).
+- No `neverForLocation` or `maxSdkVersion` metadata. `nsh-cli` 0.8.1 cannot write those attributes, so Android 11-and-older scanning needs app-level location permission/services (decisions.md #15).

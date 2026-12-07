@@ -9,6 +9,7 @@ Hard rules for humans and coding agents in this repo.
 - Docs read like a competent human wrote them: direct, concrete, no marketing filler.
 - Dead code is deleted. No speculative abstractions.
 - Every behaviour change needs a test. A test is seen to fail once before it counts.
+- Keep the Rust and TypeScript versions' semantics the same. A behaviour change lands in both, with a test in both.
 - An operation resolves exactly once: success, a coded failure, or a cancel. It never hangs.
 - Status claims in README and docs must match what CI runs. A claim with no passing run is unverified.
 
