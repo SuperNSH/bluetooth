@@ -93,7 +93,7 @@ TypeScript (the biometrics `errors.ts` pattern):
 
 ## Edge cases
 
-Each case maps to one canonical test name, identical across languages: a Rust integration test `fn` in `tests/`, a TypeScript `test("...")` in `examples/tsx-app/tests/`. CI runs both on every push.
+Each case maps to one canonical test name, identical across languages: a Rust integration test `fn` in `tests/`, a TypeScript `test("...")` in `examples/tsx-app/tests/`. CI runs both on every push to `master` and on pull requests.
 
 | # | Case | Test name | Triggered by |
 |---|---|---|---|

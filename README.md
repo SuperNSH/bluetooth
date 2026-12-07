@@ -133,7 +133,7 @@ mount(App);
 
 ## What CI does
 
-CI runs on every push and pull request on GitHub's runners:
+CI runs on every push to `master` and on pull requests, on GitHub's runners:
 
 - **Format:** `cargo fmt --check` for the root crate and `examples/rust-app`.
 - **Rust** on Ubuntu, macOS and Windows: Clippy with `-D warnings` over all targets and the test suite for `nsh-bluetooth` and `examples/rust-app`.
