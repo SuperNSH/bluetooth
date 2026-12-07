@@ -11,7 +11,7 @@ BLE central and peripheral roles for NSH apps.
 
 ## Recommended path
 
-btleplug for central. Native peripheral code for Apple and Android.
+Superseded by decisions.md #4: native bridges on every platform, not btleplug.
 
 ## Edge cases to design for
 
