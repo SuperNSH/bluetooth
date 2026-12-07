@@ -6,6 +6,6 @@
   "entry": "App.tsx",
   "capabilities": {},
   "dependencies": {
-    "nsh-bluetooth": { "path": "../../crates/nsh-bluetooth" }
+    "nsh-bluetooth": { "path": "../.." }
   }
 }

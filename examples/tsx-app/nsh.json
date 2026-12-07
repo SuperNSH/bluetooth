@@ -1,0 +1,11 @@
+{
+  "name": "nsh-bluetooth tsx",
+  "id": "dev.supernsh.bluetooth.tsx",
+  "version": "0.1.0",
+  "build": 1,
+  "entry": "App.tsx",
+  "capabilities": {},
+  "dependencies": {
+    "nsh-bluetooth": { "path": "../.." }
+  }
+}

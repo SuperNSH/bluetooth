@@ -1,9 +1,0 @@
-{
-  "extends": "./.nsh/tsconfig.json",
-  "compilerOptions": {
-    "noUncheckedIndexedAccess": true,
-    "noUnusedLocals": true,
-    "verbatimModuleSyntax": true
-  },
-  "include": ["App.tsx", "src/**/*.ts", "tests/**/*.ts", "tests/**/*.tsx"]
-}
