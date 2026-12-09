@@ -19,7 +19,7 @@ In the app's directory:
 nsh add nsh-bluetooth
 ```
 
-Needs NSH 0.8.1 or later. The TSX imports are `nsh-bluetooth`, `nsh-bluetooth/rust` and `nsh-bluetooth/memory`. The native class is registered as `nsh-bluetooth/native`.
+Needs NSH 0.9.0 or later. The TSX imports are `nsh-bluetooth`, `nsh-bluetooth/rust` and `nsh-bluetooth/memory`. The native class is registered as `nsh-bluetooth/native`.
 
 ## Try the demo
 

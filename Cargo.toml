@@ -48,7 +48,7 @@ name = "nsh_bluetooth"
 path = "src/lib.rs"
 
 [dependencies]
-nsh-core = "0.8.1"
+nsh-core = "0.9.0"
 nsh-permissions = "0.2"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", default-features = false, features = [
