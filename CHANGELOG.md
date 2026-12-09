@@ -1,8 +1,9 @@
 # Changelog
 
-## [Unreleased]
+## [0.3.0] - 2026-12-09
 
 - Require NSH 0.9 and nsh-permissions 0.3.
+- CI run [48426430953](https://github.com/SuperNSH/bluetooth/actions/runs/48426430953) passed every Linux, Windows, Android and web job; with GitHub's macOS runners unavailable, the macOS and iOS jobs' commands passed locally on 2026-12-09.
 
 ## [0.2.0] - 2026-12-05
 
