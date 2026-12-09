@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+
+- Require NSH 0.9 and nsh-permissions 0.3.
+
 ## [0.2.0] - 2026-12-05
 
 - Add the NSH 0.8 native module: `#[native_module("nsh-bluetooth/native")]` and `#[class] NativeBluetooth`.
