@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.4.0] - 2026-12-18
+
+- Require NSH 0.10.1 and nsh-permissions 0.4.
+
 ## [0.3.0] - 2026-12-09
 
 - Require NSH 0.9 and nsh-permissions 0.3.
