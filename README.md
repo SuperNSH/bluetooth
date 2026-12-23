@@ -45,7 +45,7 @@ Add the crate to `Cargo.toml`:
 
 ```toml
 [dependencies]
-nsh-bluetooth = "0.4"
+nsh-bluetooth = "0.5"
 ```
 
 ```rust
