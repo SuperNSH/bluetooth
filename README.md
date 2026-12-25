@@ -136,12 +136,12 @@ mount(App);
 CI runs on every push to `master` and on pull requests, on GitHub's runners:
 
 - **Format:** `cargo fmt --check` for the root crate and `examples/rust-app`.
-- **Rust** on Ubuntu, macOS and Windows: Clippy with `-D warnings` over all targets and the test suite for `nsh-bluetooth` and `examples/rust-app`.
+- **Rust** on Ubuntu, macOS and Windows: Clippy with `-D warnings` over all targets and the test suite for `nsh-bluetooth` and `examples/rust-app`. The macOS job also runs Clippy for iOS and the iOS simulator.
 - **Package:** `scripts/publish-crates.sh verify` and `scripts/check-nsh-add.sh`, which installs the packaged `.crate` into a fresh TSX app and checks the exports and generated native declarations.
-- **Cross-check** for iOS, the iOS simulator, Android and wasm: Clippy for each target, which compiles each bridge.
+- **Cross-check** for Android and wasm: Clippy for each target, which compiles each bridge.
 - **TypeScript:** `nsh check`, `nsh build` with no warnings, and `nsh test` in `examples/tsx-app`, plus `nsh check` in `examples/demo`.
 - **Android library:** `scripts/check-jar.sh` verifies the committed bridge JAR matches `android/src/`.
-- **Demo**, on `master` only: the demo is packaged for macOS and Windows on both x86_64 and arm64, Linux on x86_64 and arm64, the iOS simulator, Android and the web, and the `latest` release is replaced with those nine builds.
+- **Demo**, on `master` only: the demo is packaged for macOS and Windows on both x86_64 and arm64, Linux on x86_64 and arm64, the iOS simulator, Android and the web, and the `latest` release is replaced with those nine builds. The Apple builds are added when their Macs finish; until then the release keeps the previous ones and says so.
 - **Pages**, on `master` only: the demo's web build is deployed to https://supernsh.github.io/bluetooth/.
 
 Every edge case in `docs/goals.md` has a Rust test in `tests/` and a TSX test in `examples/tsx-app/tests/` under the same name. Both halves carry the same 35 error codes.
