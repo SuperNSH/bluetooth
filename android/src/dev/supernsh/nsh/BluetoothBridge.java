@@ -37,8 +37,10 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -100,6 +102,18 @@ public final class BluetoothBridge {
     private static final Object SERVER_LOCK = new Object();
     private static BluetoothGattServer gattServer;
     private static final ConcurrentHashMap<String, byte[]> serverValues = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, byte[]> serverDescriptorValues =
+            new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, PreparedWrite> preparedWrites =
+            new ConcurrentHashMap<>();
+    private static final long NOTIFY_TIMEOUT_MS = 10_000L;
+    private static final Object NOTIFY_LOCK = new Object();
+    private static volatile BluetoothDevice notifyingDevice;
+    private static volatile CompletableFuture<Integer> pendingNotification;
+    private static String originalName;
+    private static String advertisedName;
+    private static boolean nameChanged;
+    private static final int MAX_ATTRIBUTE_LENGTH = 512;
     private static final ConcurrentHashMap<String, Set<BluetoothDevice>> serverSubscribers =
             new ConcurrentHashMap<>();
     private static final Set<BluetoothDevice> serverDevices = ConcurrentHashMap.newKeySet();
@@ -120,6 +134,8 @@ public final class BluetoothBridge {
 
     private static native void onGattRequest(byte[] payload);
 
+    private static native void onScanFailed(int status);
+
     private static final BroadcastReceiver stateReceiver =
             new BroadcastReceiver() {
                 @Override
@@ -131,6 +147,16 @@ public final class BluetoothBridge {
                     int state =
                             intent.getIntExtra(
                                     BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR);
+                    if (state == BluetoothAdapter.STATE_OFF
+                            || state == BluetoothAdapter.STATE_TURNING_OFF) {
+                        new Thread(BluetoothBridge::releaseAfterAdapterOff).start();
+                    } else if (state == BluetoothAdapter.STATE_ON) {
+                        synchronized (SERVER_LOCK) {
+                            if (!advertising.get()) {
+                                restoreNameLocked();
+                            }
+                        }
+                    }
                     safeOnAdapterState(state);
                 }
             };
@@ -167,6 +193,41 @@ public final class BluetoothBridge {
         try {
             onGattRequest(payload);
         } catch (UnsatisfiedLinkError ignored) {
+        }
+    }
+
+    private static void safeOnScanFailed(int status) {
+        try {
+            onScanFailed(status);
+        } catch (UnsatisfiedLinkError ignored) {
+        }
+    }
+
+    private static void releaseAfterAdapterOff() {
+        synchronized (SCAN_LOCK) {
+            if (activeScanCallback != null) {
+                activeScanCallback = null;
+                safeOnScanFailed(ERR_POWERED_OFF);
+            }
+        }
+        for (String id : new ArrayList<>(sessions.keySet())) {
+            disconnect(id);
+        }
+        synchronized (SERVER_LOCK) {
+            activeAdvertiseCallback = null;
+            advertising.set(false);
+            if (gattServer != null) {
+                try {
+                    gattServer.close();
+                } catch (SecurityException ignored) {
+                }
+                gattServer = null;
+            }
+            serverValues.clear();
+            serverDescriptorValues.clear();
+            serverSubscribers.clear();
+            serverDevices.clear();
+            preparedWrites.clear();
         }
     }
 
@@ -318,7 +379,14 @@ public final class BluetoothBridge {
                         @Override
                         public void onScanFailed(int errorCode) {
                             synchronized (SCAN_LOCK) {
+                                if (activeScanCallback != this) {
+                                    return;
+                                }
                                 activeScanCallback = null;
+                                safeOnScanFailed(
+                                        errorCode == ScanCallback.SCAN_FAILED_FEATURE_UNSUPPORTED
+                                                ? ERR_UNSUPPORTED
+                                                : ERR_SCAN_START_FAILED);
                             }
                         }
                     };
@@ -492,11 +560,11 @@ public final class BluetoothBridge {
     private static boolean sessionMatchesServices(String address, List<UUID> wanted) {
         DeviceSession session = sessions.get(address);
         if (session == null || session.gatt == null) {
-            return true;
+            return false;
         }
         List<BluetoothGattService> services = session.gatt.getServices();
-        if (services == null || services.isEmpty()) {
-            return true;
+        if (services == null) {
+            return false;
         }
         for (UUID uuid : wanted) {
             for (BluetoothGattService svc : services) {
@@ -554,8 +622,16 @@ public final class BluetoothBridge {
             sessions.remove(id, session);
             return ERR_UNAUTHORIZED;
         }
+        if (session.cancelled) {
+            session.close();
+            return ERR_CANCELLED;
+        }
 
         OpResult result = awaitFuture(future, ERR_CONNECT_FAILED);
+        if (session.cancelled) {
+            session.close();
+            return ERR_CANCELLED;
+        }
         if (result.status != OK) {
             sessions.remove(id, session);
             session.close();
@@ -572,6 +648,7 @@ public final class BluetoothBridge {
             return OK;
         }
         boolean wasConnected = session.connected;
+        session.cancelled = true;
         session.close();
         if (wasConnected) {
             safeOnConnectionState(id, false);
@@ -594,6 +671,7 @@ public final class BluetoothBridge {
         }
         OpResult res =
                 session.runOp(
+                        "rssi",
                         () -> {
                             try {
                                 return session.gatt.readRemoteRssi() ? OK : ERR_CONNECT_FAILED;
@@ -617,6 +695,7 @@ public final class BluetoothBridge {
         }
         OpResult res =
                 session.runOp(
+                        "mtu",
                         () -> {
                             try {
                                 return session.gatt.requestMtu(mtu) ? OK : ERR_MTU_CHANGE_FAILED;
@@ -640,6 +719,7 @@ public final class BluetoothBridge {
         }
         OpResult res =
                 session.runOp(
+                        "discover",
                         () -> {
                             try {
                                 return session.gatt.discoverServices()
@@ -689,8 +769,9 @@ public final class BluetoothBridge {
                 out.writeU16(descs.size());
                 for (BluetoothGattDescriptor desc : descs) {
                     out.writeText(uuidString(desc.getUuid()));
+                    out.writeOptionalBytes(null);
                 }
-                out.writeU8(0); // value not cached at discovery time
+                out.writeU8(0);
             }
         }
         return out.toByteArray();
@@ -709,6 +790,7 @@ public final class BluetoothBridge {
         BluetoothGattCharacteristic ch = lookup.value;
         OpResult res =
                 session.runOp(
+                        opTag("read", ch),
                         () -> {
                             try {
                                 return session.gatt.readCharacteristic(ch)
@@ -748,6 +830,7 @@ public final class BluetoothBridge {
                         : BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE;
         OpResult res =
                 session.runOp(
+                        opTag("write", ch),
                         () -> {
                             try {
                                 if (Build.VERSION.SDK_INT >= 33) {
@@ -809,6 +892,7 @@ public final class BluetoothBridge {
 
         OpResult res =
                 session.runOp(
+                        opTag("writeDescriptor", cccd),
                         () -> {
                             try {
                                 if (Build.VERSION.SDK_INT >= 33) {
@@ -845,6 +929,7 @@ public final class BluetoothBridge {
         BluetoothGattDescriptor desc = lookup.value;
         OpResult res =
                 session.runOp(
+                        opTag("readDescriptor", desc),
                         () -> {
                             try {
                                 return session.gatt.readDescriptor(desc)
@@ -880,6 +965,7 @@ public final class BluetoothBridge {
         byte[] payload = data != null ? data : new byte[0];
         OpResult res =
                 session.runOp(
+                        opTag("writeDescriptor", desc),
                         () -> {
                             try {
                                 if (Build.VERSION.SDK_INT >= 33) {
@@ -920,12 +1006,13 @@ public final class BluetoothBridge {
         if (ready != OK) {
             return ready;
         }
-        BluetoothGattService service;
+        DecodedService decoded;
         try {
-            service = decodeServicePayload(payload);
+            decoded = decodeServicePayload(payload);
         } catch (IllegalArgumentException e) {
             return ERR_INVALID_IDENTIFIERS;
         }
+        BluetoothGattService service = decoded.service;
 
         synchronized (SERVER_LOCK) {
             BluetoothGattServer server;
@@ -934,8 +1021,17 @@ public final class BluetoothBridge {
             } catch (SecurityException e) {
                 return ERR_UNAUTHORIZED;
             }
-            if (server == null) {
+            if (server == null || server.getService(service.getUuid()) != null) {
                 return ERR_SERVER_FAILED;
+            }
+            for (UUID uuid : decoded.included) {
+                BluetoothGattService included = server.getService(uuid);
+                if (included == null) {
+                    return ERR_SERVICE_NOT_FOUND;
+                }
+                if (!service.addService(included)) {
+                    return ERR_SERVER_FAILED;
+                }
             }
             CompletableFuture<Integer> future = new CompletableFuture<>();
             pendingServiceAdd = future;
@@ -950,9 +1046,12 @@ public final class BluetoothBridge {
             }
             try {
                 Integer status = future.get(OP_TIMEOUT_MS, TimeUnit.MILLISECONDS);
-                return (status != null && status == BluetoothGatt.GATT_SUCCESS)
-                        ? OK
-                        : ERR_SERVER_FAILED;
+                if (status == null || status != BluetoothGatt.GATT_SUCCESS) {
+                    return ERR_SERVER_FAILED;
+                }
+                serverValues.putAll(decoded.values);
+                serverDescriptorValues.putAll(decoded.descriptorValues);
+                return OK;
             } catch (TimeoutException e) {
                 return ERR_TIMEOUT;
             } catch (Exception e) {
@@ -981,6 +1080,7 @@ public final class BluetoothBridge {
                 }
                 String prefix = uuidString(uuid) + "|";
                 serverValues.keySet().removeIf(k -> k.startsWith(prefix));
+                serverDescriptorValues.keySet().removeIf(k -> k.startsWith(prefix));
                 serverSubscribers.keySet().removeIf(k -> k.startsWith(prefix));
                 return OK;
             } catch (SecurityException e) {
@@ -1013,9 +1113,15 @@ public final class BluetoothBridge {
 
         synchronized (SERVER_LOCK) {
             stopAdvertisingLocked();
-            if (localName != null && !localName.isEmpty()) {
+            boolean named = localName != null && !localName.isEmpty();
+            if (named) {
                 try {
-                    bluetoothAdapter.setName(localName);
+                    String current = bluetoothAdapter.getName();
+                    if (originalName == null || !advertisedName.equals(current)) {
+                        originalName = current;
+                    }
+                    advertisedName = localName;
+                    nameChanged = bluetoothAdapter.setName(localName) || nameChanged;
                 } catch (SecurityException ignored) {
                 }
             }
@@ -1026,10 +1132,12 @@ public final class BluetoothBridge {
                             .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
                             .build();
             AdvertiseData.Builder dataBuilder =
-                    new AdvertiseData.Builder().setIncludeDeviceName(localName != null);
+                    new AdvertiseData.Builder().setIncludeDeviceName(false);
             for (UUID uuid : uuids) {
                 dataBuilder.addServiceUuid(new ParcelUuid(uuid));
             }
+            AdvertiseData response =
+                    new AdvertiseData.Builder().setIncludeDeviceName(named).build();
             CompletableFuture<Integer> startFuture = new CompletableFuture<>();
             AdvertiseCallback callback =
                     new AdvertiseCallback() {
@@ -1046,10 +1154,12 @@ public final class BluetoothBridge {
                         }
                     };
             try {
-                advertiser.startAdvertising(settings, dataBuilder.build(), callback);
+                advertiser.startAdvertising(settings, dataBuilder.build(), response, callback);
             } catch (SecurityException e) {
+                restoreNameLocked();
                 return ERR_UNAUTHORIZED;
             } catch (RuntimeException e) {
+                restoreNameLocked();
                 return ERR_ADVERTISE_FAILED;
             }
             try {
@@ -1058,12 +1168,25 @@ public final class BluetoothBridge {
                     activeAdvertiseCallback = callback;
                     return OK;
                 }
+                restoreNameLocked();
                 return ERR_ADVERTISE_FAILED;
             } catch (TimeoutException e) {
+                restoreNameLocked();
                 return ERR_TIMEOUT;
             } catch (Exception e) {
+                restoreNameLocked();
                 return ERR_ADVERTISE_FAILED;
             }
+        }
+    }
+
+    private static void restoreNameLocked() {
+        if (!nameChanged || originalName == null || bluetoothAdapter == null) {
+            return;
+        }
+        try {
+            nameChanged = !bluetoothAdapter.setName(originalName);
+        } catch (SecurityException ignored) {
         }
     }
 
@@ -1077,6 +1200,7 @@ public final class BluetoothBridge {
         AdvertiseCallback callback = activeAdvertiseCallback;
         activeAdvertiseCallback = null;
         advertising.set(false);
+        restoreNameLocked();
         if (callback == null || bluetoothAdapter == null) {
             return OK;
         }
@@ -1111,7 +1235,6 @@ public final class BluetoothBridge {
         return OK;
     }
 
-    @SuppressWarnings("deprecation")
     public static int notify(String serviceUuid, String charUuid, byte[] data) {
         UUID sUuid;
         UUID cUuid;
@@ -1123,41 +1246,89 @@ public final class BluetoothBridge {
         }
         byte[] payload = data != null ? Arrays.copyOf(data, data.length) : new byte[0];
         String key = serverKey(sUuid, cUuid);
-        serverValues.put(key, payload);
 
-        synchronized (SERVER_LOCK) {
-            if (gattServer == null) {
-                return ERR_SERVER_FAILED;
-            }
-            BluetoothGattService svc = gattServer.getService(sUuid);
-            if (svc == null) {
-                return ERR_SERVICE_NOT_FOUND;
-            }
-            BluetoothGattCharacteristic ch = svc.getCharacteristic(cUuid);
-            if (ch == null) {
-                return ERR_CHAR_NOT_FOUND;
+        synchronized (NOTIFY_LOCK) {
+            BluetoothGattServer server;
+            BluetoothGattCharacteristic ch;
+            synchronized (SERVER_LOCK) {
+                server = gattServer;
+                if (server == null) {
+                    return ERR_SERVER_FAILED;
+                }
+                BluetoothGattService svc = server.getService(sUuid);
+                if (svc == null) {
+                    return ERR_SERVICE_NOT_FOUND;
+                }
+                ch = svc.getCharacteristic(cUuid);
+                if (ch == null) {
+                    return ERR_CHAR_NOT_FOUND;
+                }
+                serverValues.put(key, payload);
             }
             boolean confirm =
                     (ch.getProperties() & BluetoothGattCharacteristic.PROPERTY_NOTIFY) == 0
                             && (ch.getProperties() & BluetoothGattCharacteristic.PROPERTY_INDICATE)
                                     != 0;
-            Set<BluetoothDevice> targets = serverSubscribers.get(key);
-            if (targets == null || targets.isEmpty()) {
-                targets = serverDevices;
+            Set<BluetoothDevice> subscribers = serverSubscribers.get(key);
+            if (subscribers == null || subscribers.isEmpty()) {
+                return ERR_CHAR_NOTIFY_FAILED;
             }
-            for (BluetoothDevice device : targets) {
-                try {
-                    if (Build.VERSION.SDK_INT >= 33) {
-                        gattServer.notifyCharacteristicChanged(device, ch, confirm, payload);
-                    } else {
-                        ch.setValue(payload);
-                        gattServer.notifyCharacteristicChanged(device, ch, confirm);
-                    }
-                } catch (SecurityException e) {
-                    return ERR_UNAUTHORIZED;
+            for (BluetoothDevice device : new ArrayList<>(subscribers)) {
+                int status = notifyOne(server, device, ch, confirm, payload);
+                if (status != OK) {
+                    return status;
                 }
             }
             return OK;
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private static int notifyOne(
+            BluetoothGattServer server,
+            BluetoothDevice device,
+            BluetoothGattCharacteristic ch,
+            boolean confirm,
+            byte[] payload) {
+        CompletableFuture<Integer> sent = new CompletableFuture<>();
+        notifyingDevice = device;
+        pendingNotification = sent;
+        try {
+            boolean accepted;
+            if (Build.VERSION.SDK_INT >= 33) {
+                accepted =
+                        server.notifyCharacteristicChanged(device, ch, confirm, payload)
+                                == BluetoothStatusCodes.SUCCESS;
+            } else {
+                ch.setValue(payload);
+                accepted = server.notifyCharacteristicChanged(device, ch, confirm);
+            }
+            if (!accepted) {
+                return ERR_CHAR_NOTIFY_FAILED;
+            }
+            Integer status = sent.get(NOTIFY_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+            return status != null && status == BluetoothGatt.GATT_SUCCESS
+                    ? OK
+                    : ERR_CHAR_NOTIFY_FAILED;
+        } catch (SecurityException e) {
+            return ERR_UNAUTHORIZED;
+        } catch (TimeoutException e) {
+            return ERR_TIMEOUT;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return ERR_CANCELLED;
+        } catch (Exception e) {
+            return ERR_CHAR_NOTIFY_FAILED;
+        } finally {
+            pendingNotification = null;
+            notifyingDevice = null;
+        }
+    }
+
+    private static void completeNotification(BluetoothDevice device, int status) {
+        CompletableFuture<Integer> pending = pendingNotification;
+        if (pending != null && device.equals(notifyingDevice)) {
+            pending.complete(status);
         }
     }
 
@@ -1184,6 +1355,8 @@ public final class BluetoothBridge {
                         for (Set<BluetoothDevice> subs : serverSubscribers.values()) {
                             subs.remove(device);
                         }
+                        preparedWrites.keySet().removeIf(k -> k.startsWith(device.getAddress() + " "));
+                        completeNotification(device, BluetoothGatt.GATT_FAILURE);
                     }
                 }
 
@@ -1229,32 +1402,88 @@ public final class BluetoothBridge {
                         byte[] value) {
                     byte[] bytes = value != null ? value : new byte[0];
                     BluetoothGattService svc = characteristic.getService();
+                    int status = BluetoothGatt.GATT_SUCCESS;
                     if (svc != null) {
-                        if (offset == 0) {
-                            serverValues.put(
-                                    serverKey(svc.getUuid(), characteristic.getUuid()),
-                                    Arrays.copyOf(bytes, bytes.length));
+                        String key = serverKey(svc.getUuid(), characteristic.getUuid());
+                        if (offset + bytes.length > MAX_ATTRIBUTE_LENGTH) {
+                            status = BluetoothGatt.GATT_INVALID_ATTRIBUTE_LENGTH;
+                        } else if (preparedWrite) {
+                            PreparedWrite pending =
+                                    preparedWrites.computeIfAbsent(
+                                            device.getAddress() + " " + key,
+                                            k ->
+                                                    new PreparedWrite(
+                                                            svc.getUuid(),
+                                                            characteristic.getUuid(),
+                                                            offset));
+                            if (offset != pending.offset + pending.data.size()) {
+                                status = BluetoothGatt.GATT_INVALID_OFFSET;
+                            } else {
+                                pending.data.write(bytes, 0, bytes.length);
+                            }
+                        } else {
+                            byte[] written = writeAt(serverValues.get(key), offset, bytes);
+                            if (written == null) {
+                                status = BluetoothGatt.GATT_INVALID_OFFSET;
+                            } else {
+                                serverValues.put(key, written);
+                                emitWriteRequest(
+                                        svc.getUuid(),
+                                        characteristic.getUuid(),
+                                        offset,
+                                        bytes,
+                                        responseNeeded);
+                            }
                         }
-                        emitWriteRequest(
-                                svc.getUuid(),
-                                characteristic.getUuid(),
-                                offset,
-                                bytes,
-                                responseNeeded);
                     }
                     if (responseNeeded) {
                         try {
                             if (gattServer != null) {
-                                gattServer.sendResponse(
-                                        device,
-                                        requestId,
-                                        BluetoothGatt.GATT_SUCCESS,
-                                        offset,
-                                        bytes);
+                                gattServer.sendResponse(device, requestId, status, offset, bytes);
                             }
                         } catch (SecurityException ignored) {
                         }
                     }
+                }
+
+                @Override
+                public void onExecuteWrite(BluetoothDevice device, int requestId, boolean execute) {
+                    String prefix = device.getAddress() + " ";
+                    int status = BluetoothGatt.GATT_SUCCESS;
+                    for (String id : new ArrayList<>(preparedWrites.keySet())) {
+                        if (!id.startsWith(prefix)) {
+                            continue;
+                        }
+                        PreparedWrite pending = preparedWrites.remove(id);
+                        if (!execute || pending == null) {
+                            continue;
+                        }
+                        String key = serverKey(pending.serviceUuid, pending.charUuid);
+                        byte[] data = pending.data.toByteArray();
+                        byte[] written = writeAt(serverValues.get(key), pending.offset, data);
+                        if (written == null) {
+                            status = BluetoothGatt.GATT_INVALID_OFFSET;
+                            continue;
+                        }
+                        serverValues.put(key, written);
+                        emitWriteRequest(
+                                pending.serviceUuid,
+                                pending.charUuid,
+                                pending.offset,
+                                data,
+                                true);
+                    }
+                    try {
+                        if (gattServer != null) {
+                            gattServer.sendResponse(device, requestId, status, 0, null);
+                        }
+                    } catch (SecurityException ignored) {
+                    }
+                }
+
+                @Override
+                public void onNotificationSent(BluetoothDevice device, int status) {
+                    completeNotification(device, status);
                 }
 
                 @Override
@@ -1263,22 +1492,46 @@ public final class BluetoothBridge {
                         int requestId,
                         int offset,
                         BluetoothGattDescriptor descriptor) {
-                    byte[] val = BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE;
-                    if (CCCD_UUID.equals(descriptor.getUuid())) {
-                        BluetoothGattCharacteristic ch = descriptor.getCharacteristic();
-                        BluetoothGattService svc = ch != null ? ch.getService() : null;
-                        if (svc != null) {
-                            Set<BluetoothDevice> subs =
-                                    serverSubscribers.get(serverKey(svc.getUuid(), ch.getUuid()));
-                            if (subs != null && subs.contains(device)) {
-                                val = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE;
+                    BluetoothGattCharacteristic ch = descriptor.getCharacteristic();
+                    BluetoothGattService svc = ch != null ? ch.getService() : null;
+                    byte[] full = new byte[0];
+                    if (svc != null) {
+                        String key = serverKey(svc.getUuid(), ch.getUuid());
+                        if (CCCD_UUID.equals(descriptor.getUuid())) {
+                            Set<BluetoothDevice> subs = serverSubscribers.get(key);
+                            boolean subscribed = subs != null && subs.contains(device);
+                            boolean notifies =
+                                    (ch.getProperties()
+                                                    & BluetoothGattCharacteristic.PROPERTY_NOTIFY)
+                                            != 0;
+                            full =
+                                    !subscribed
+                                            ? BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE
+                                            : notifies
+                                                    ? BluetoothGattDescriptor
+                                                            .ENABLE_NOTIFICATION_VALUE
+                                                    : BluetoothGattDescriptor
+                                                            .ENABLE_INDICATION_VALUE;
+                        } else {
+                            byte[] stored =
+                                    serverDescriptorValues.get(
+                                            key + "|" + uuidString(descriptor.getUuid()));
+                            if (stored != null) {
+                                full = stored;
                             }
                         }
                     }
+                    int status =
+                            offset > full.length
+                                    ? BluetoothGatt.GATT_INVALID_OFFSET
+                                    : BluetoothGatt.GATT_SUCCESS;
+                    byte[] slice =
+                            offset >= full.length
+                                    ? new byte[0]
+                                    : Arrays.copyOfRange(full, offset, full.length);
                     try {
                         if (gattServer != null) {
-                            gattServer.sendResponse(
-                                    device, requestId, BluetoothGatt.GATT_SUCCESS, offset, val);
+                            gattServer.sendResponse(device, requestId, status, offset, slice);
                         }
                     } catch (SecurityException ignored) {
                     }
@@ -1354,7 +1607,17 @@ public final class BluetoothBridge {
         safeOnGattRequest(out.toByteArray());
     }
 
-    private static BluetoothGattService decodeServicePayload(byte[] payload) {
+    private static byte[] writeAt(byte[] current, int offset, byte[] data) {
+        byte[] base = current != null ? current : new byte[0];
+        if (offset < 0 || offset > base.length) {
+            return null;
+        }
+        byte[] written = Arrays.copyOf(base, offset + data.length);
+        System.arraycopy(data, 0, written, offset, data.length);
+        return written;
+    }
+
+    private static DecodedService decodeServicePayload(byte[] payload) {
         WireReader r = new WireReader(payload);
         int count = r.readU16();
         if (count < 1) {
@@ -1362,16 +1625,17 @@ public final class BluetoothBridge {
         }
         UUID serviceUuid = r.readUuid();
         boolean primary = r.readU8() != 0;
+        DecodedService decoded =
+                new DecodedService(
+                        new BluetoothGattService(
+                                serviceUuid,
+                                primary
+                                        ? BluetoothGattService.SERVICE_TYPE_PRIMARY
+                                        : BluetoothGattService.SERVICE_TYPE_SECONDARY));
         int includedCount = r.readU16();
         for (int i = 0; i < includedCount; i++) {
-            r.readUuid();
+            decoded.included.add(r.readUuid());
         }
-        BluetoothGattService service =
-                new BluetoothGattService(
-                        serviceUuid,
-                        primary
-                                ? BluetoothGattService.SERVICE_TYPE_PRIMARY
-                                : BluetoothGattService.SERVICE_TYPE_SECONDARY);
         int charCount = r.readU16();
         for (int i = 0; i < charCount; i++) {
             UUID charUuid = r.readUuid();
@@ -1382,14 +1646,20 @@ public final class BluetoothBridge {
             boolean hasCccd = false;
             for (int j = 0; j < descCount; j++) {
                 UUID descUuid = r.readUuid();
-                if (CCCD_UUID.equals(descUuid)) {
-                    hasCccd = true;
+                boolean cccd = CCCD_UUID.equals(descUuid);
+                hasCccd = hasCccd || cccd;
+                if (r.readU8() != 0) {
+                    decoded.descriptorValues.put(
+                            serverKey(serviceUuid, charUuid) + "|" + uuidString(descUuid),
+                            r.readBytes());
                 }
                 ch.addDescriptor(
                         new BluetoothGattDescriptor(
                                 descUuid,
-                                BluetoothGattDescriptor.PERMISSION_READ
-                                        | BluetoothGattDescriptor.PERMISSION_WRITE));
+                                cccd
+                                        ? BluetoothGattDescriptor.PERMISSION_READ
+                                                | BluetoothGattDescriptor.PERMISSION_WRITE
+                                        : BluetoothGattDescriptor.PERMISSION_READ));
             }
             if (!hasCccd
                     && ((props
@@ -1403,12 +1673,11 @@ public final class BluetoothBridge {
                                         | BluetoothGattDescriptor.PERMISSION_WRITE));
             }
             if (r.readU8() != 0) {
-                byte[] initialValue = r.readBytes();
-                serverValues.put(serverKey(serviceUuid, charUuid), initialValue);
+                decoded.values.put(serverKey(serviceUuid, charUuid), r.readBytes());
             }
-            service.addCharacteristic(ch);
+            decoded.service.addCharacteristic(ch);
         }
-        return service;
+        return decoded;
     }
 
     private static int permissionsForProperties(int props) {
@@ -1562,43 +1831,91 @@ public final class BluetoothBridge {
         int run();
     }
 
+    private static final class PreparedWrite {
+        final UUID serviceUuid;
+        final UUID charUuid;
+        final int offset;
+        final ByteArrayOutputStream data = new ByteArrayOutputStream();
+
+        PreparedWrite(UUID serviceUuid, UUID charUuid, int offset) {
+            this.serviceUuid = serviceUuid;
+            this.charUuid = charUuid;
+            this.offset = offset;
+        }
+    }
+
+    private static final class DecodedService {
+        final BluetoothGattService service;
+        final List<UUID> included = new ArrayList<>();
+        final Map<String, byte[]> values = new HashMap<>();
+        final Map<String, byte[]> descriptorValues = new HashMap<>();
+
+        DecodedService(BluetoothGattService service) {
+            this.service = service;
+        }
+    }
+
+    private static final class PendingOp {
+        final String tag;
+        final CompletableFuture<OpResult> future = new CompletableFuture<>();
+
+        PendingOp(String tag) {
+            this.tag = tag;
+        }
+    }
+
+    private static String opTag(String kind, BluetoothGattCharacteristic ch) {
+        return kind + " " + ch.getUuid() + " " + ch.getInstanceId();
+    }
+
+    private static String opTag(String kind, BluetoothGattDescriptor desc) {
+        return opTag(kind, desc.getCharacteristic()) + " " + desc.getUuid();
+    }
+
     private static final class DeviceSession {
         final String id;
         final ReentrantLock opLock = new ReentrantLock();
         volatile BluetoothGatt gatt;
         volatile boolean connected;
+        volatile boolean cancelled;
         volatile boolean servicesDiscovered;
         volatile CompletableFuture<OpResult> connectFuture;
-        volatile CompletableFuture<OpResult> pendingOp;
+        volatile PendingOp pendingOp;
 
         DeviceSession(String id) {
             this.id = id;
         }
 
-        OpResult runOp(IntAction action) {
+        OpResult runOp(String tag, IntAction action) {
             opLock.lock();
             try {
                 if (!connected || gatt == null) {
                     return OpResult.err(ERR_DEVICE_NOT_CONNECTED);
                 }
-                CompletableFuture<OpResult> future = new CompletableFuture<>();
-                pendingOp = future;
+                PendingOp op = new PendingOp(tag);
+                pendingOp = op;
                 int startStatus = action.run();
                 if (startStatus != OK) {
-                    pendingOp = null;
                     return OpResult.err(startStatus);
                 }
-                return awaitFuture(future, -1);
+                return awaitFuture(op.future, -1);
             } finally {
                 pendingOp = null;
                 opLock.unlock();
             }
         }
 
-        void completeOp(OpResult result) {
-            CompletableFuture<OpResult> f = pendingOp;
-            if (f != null) {
-                f.complete(result);
+        void completeOp(String tag, OpResult result) {
+            PendingOp op = pendingOp;
+            if (op != null && op.tag.equals(tag)) {
+                op.future.complete(result);
+            }
+        }
+
+        void failOp(OpResult result) {
+            PendingOp op = pendingOp;
+            if (op != null) {
+                op.future.complete(result);
             }
         }
 
@@ -1609,7 +1926,7 @@ public final class BluetoothBridge {
             if (cf != null) {
                 cf.complete(OpResult.err(ERR_DISCONNECTED));
             }
-            completeOp(OpResult.err(ERR_DISCONNECTED));
+            failOp(OpResult.err(ERR_DISCONNECTED));
             BluetoothGatt g = gatt;
             gatt = null;
             if (g != null) {
@@ -1648,7 +1965,7 @@ public final class BluetoothBridge {
                             if (cf != null && !cf.isDone()) {
                                 cf.complete(OpResult.err(err));
                             }
-                            completeOp(OpResult.err(ERR_DISCONNECTED));
+                            failOp(OpResult.err(ERR_DISCONNECTED));
                             try {
                                 g.close();
                             } catch (SecurityException ignored) {
@@ -1661,7 +1978,7 @@ public final class BluetoothBridge {
 
                     @Override
                     public void onServicesDiscovered(BluetoothGatt g, int status) {
-                        completeOp(
+                        completeOp("discover",
                                 status == BluetoothGatt.GATT_SUCCESS
                                         ? OpResult.ok()
                                         : OpResult.err(status));
@@ -1669,7 +1986,7 @@ public final class BluetoothBridge {
 
                     @Override
                     public void onReadRemoteRssi(BluetoothGatt g, int rssi, int status) {
-                        completeOp(
+                        completeOp("rssi",
                                 status == BluetoothGatt.GATT_SUCCESS
                                         ? OpResult.okInt(rssi)
                                         : OpResult.err(status));
@@ -1677,7 +1994,7 @@ public final class BluetoothBridge {
 
                     @Override
                     public void onMtuChanged(BluetoothGatt g, int mtu, int status) {
-                        completeOp(
+                        completeOp("mtu",
                                 status == BluetoothGatt.GATT_SUCCESS
                                         ? OpResult.okInt(mtu)
                                         : OpResult.err(status));
@@ -1689,7 +2006,7 @@ public final class BluetoothBridge {
                             BluetoothGattCharacteristic characteristic,
                             byte[] value,
                             int status) {
-                        completeOp(
+                        completeOp(opTag("read", characteristic),
                                 status == BluetoothGatt.GATT_SUCCESS
                                         ? OpResult.okBytes(value != null ? value : new byte[0])
                                         : OpResult.err(status));
@@ -1705,7 +2022,7 @@ public final class BluetoothBridge {
                             return;
                         }
                         byte[] value = characteristic.getValue();
-                        completeOp(
+                        completeOp(opTag("read", characteristic),
                                 status == BluetoothGatt.GATT_SUCCESS
                                         ? OpResult.okBytes(value != null ? value : new byte[0])
                                         : OpResult.err(status));
@@ -1716,7 +2033,7 @@ public final class BluetoothBridge {
                             BluetoothGatt g,
                             BluetoothGattCharacteristic characteristic,
                             int status) {
-                        completeOp(
+                        completeOp(opTag("write", characteristic),
                                 status == BluetoothGatt.GATT_SUCCESS
                                         ? OpResult.ok()
                                         : OpResult.err(status));
@@ -1746,7 +2063,7 @@ public final class BluetoothBridge {
                             BluetoothGattDescriptor descriptor,
                             int status,
                             byte[] value) {
-                        completeOp(
+                        completeOp(opTag("readDescriptor", descriptor),
                                 status == BluetoothGatt.GATT_SUCCESS
                                         ? OpResult.okBytes(value != null ? value : new byte[0])
                                         : OpResult.err(status));
@@ -1760,7 +2077,7 @@ public final class BluetoothBridge {
                             return;
                         }
                         byte[] value = descriptor.getValue();
-                        completeOp(
+                        completeOp(opTag("readDescriptor", descriptor),
                                 status == BluetoothGatt.GATT_SUCCESS
                                         ? OpResult.okBytes(value != null ? value : new byte[0])
                                         : OpResult.err(status));
@@ -1769,7 +2086,7 @@ public final class BluetoothBridge {
                     @Override
                     public void onDescriptorWrite(
                             BluetoothGatt g, BluetoothGattDescriptor descriptor, int status) {
-                        completeOp(
+                        completeOp(opTag("writeDescriptor", descriptor),
                                 status == BluetoothGatt.GATT_SUCCESS
                                         ? OpResult.ok()
                                         : OpResult.err(status));
