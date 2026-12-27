@@ -1,0 +1,111 @@
+{
+  "$schema": "https://supernsh.dev/schemas/site-docs.v1.json",
+  "slug": "bluetooth",
+  "name": "nsh-bluetooth",
+  "shortName": "Bluetooth",
+  "tagline": "Bluetooth Low Energy central and peripheral roles for Native Shell Rust and TSX apps.",
+  "surface": "Rust + TSX",
+  "install": {
+    "tsx": "nsh add nsh-bluetooth",
+    "rust": "cargo add nsh-bluetooth"
+  },
+  "targets": [
+    "macOS",
+    "iOS",
+    "Android",
+    "Windows",
+    "Linux"
+  ],
+  "features": [
+    {
+      "title": "Central role",
+      "body": "Scan, connect, discover services, read, write and subscribe."
+    },
+    {
+      "title": "Peripheral role",
+      "body": "Serve GATT services, advertise and notify on macOS, iOS, Android, Windows and Linux."
+    },
+    {
+      "title": "Native stacks",
+      "body": "CoreBluetooth, a packaged Android bridge, WinRT and BlueZ."
+    },
+    {
+      "title": "Coded errors",
+      "body": "Failures carry an ERR_BLUETOOTH code in Rust and TSX."
+    },
+    {
+      "title": "Test backends",
+      "body": "Memory backends in TSX and fake backends in Rust stand in for the radio."
+    }
+  ],
+  "examples": [
+    {
+      "label": "TSX",
+      "file": "snippets/hero.tsx",
+      "displayFile": "src/screens/scan.tsx",
+      "lang": "typescript"
+    },
+    {
+      "label": "Rust",
+      "file": "snippets/hero.rs",
+      "displayFile": "src/data/scan.rs",
+      "lang": "rust"
+    }
+  ],
+  "groups": [
+    {
+      "label": "Getting Started",
+      "tab": "get-started",
+      "items": [
+        {
+          "slug": "overview",
+          "file": "overview.md",
+          "title": "Overview & Installation",
+          "lang": "both"
+        }
+      ]
+    },
+    {
+      "label": "Guides",
+      "tab": "guides",
+      "items": [
+        {
+          "slug": "guides/scan-and-connect",
+          "file": "guides/scan-and-connect.md",
+          "title": "Scan and Connect",
+          "lang": "both"
+        },
+        {
+          "slug": "guides/peripheral",
+          "file": "guides/peripheral.md",
+          "title": "Act as a Peripheral",
+          "lang": "both"
+        }
+      ]
+    },
+    {
+      "label": "Examples",
+      "tab": "examples",
+      "items": [
+        {
+          "slug": "examples/basic",
+          "file": "examples/basic.md",
+          "title": "Scan List Screen",
+          "lang": "tsx"
+        }
+      ]
+    },
+    {
+      "label": "API Reference",
+      "tab": "api",
+      "items": [
+        {
+          "slug": "api/rust-and-tsx",
+          "file": "api/rust-and-tsx.md",
+          "title": "Rust & TSX API",
+          "lang": "both"
+        }
+      ]
+    }
+  ]
+}
