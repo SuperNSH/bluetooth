@@ -56,6 +56,8 @@ def status():
 
 
 def main():
+    if not adb("get-serialno").startswith("emulator-"):
+        sys.exit("this changes device settings, so it only runs on an emulator")
     api = int(adb("shell", "getprop", "ro.build.version.sdk").strip())
     apk = next(pathlib.Path(sys.argv[1]).glob("*.apk"))
     adb("shell", "settings", "put", "secure", "location_mode", "3", check=False)
