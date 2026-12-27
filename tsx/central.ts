@@ -339,39 +339,33 @@ export class Device {
   }
 
   async read(target: string | Characteristic): Promise<Uint8Array> {
-    const characteristic = this.knownCharacteristic(target);
-    await this.requireConnected();
+    const characteristic = await this.ready(() => this.knownCharacteristic(target));
     return this.shared.backend.readCharacteristic(this.id, characteristic);
   }
 
   async write(target: string | Characteristic, value: Uint8Array, writeType: WriteType = "withResponse"): Promise<void> {
-    const characteristic = this.knownCharacteristic(target);
-    await this.requireConnected();
+    const characteristic = await this.ready(() => this.knownCharacteristic(target));
     await this.shared.backend.writeCharacteristic(this.id, characteristic, value, writeType);
   }
 
   async subscribe(target: string | Characteristic): Promise<AsyncIterable<ValueNotification>> {
-    const characteristic = this.knownCharacteristic(target);
-    await this.requireConnected();
+    const characteristic = await this.ready(() => this.knownCharacteristic(target));
     return this.shared.backend.subscribeCharacteristic(this.id, characteristic);
   }
 
   async unsubscribe(target: string | Characteristic): Promise<void> {
-    const characteristic = this.knownCharacteristic(target);
-    await this.requireConnected();
+    const characteristic = await this.ready(() => this.knownCharacteristic(target));
     await this.shared.backend.unsubscribeCharacteristic(this.id, characteristic);
   }
 
   async readDescriptor(target: string | Descriptor): Promise<Uint8Array> {
-    const descriptor = this.knownDescriptor(target);
-    await this.requireConnected();
+    const descriptor = await this.ready(() => this.knownDescriptor(target));
     return this.shared.backend.readDescriptor(this.id, descriptor);
   }
 
   async writeDescriptor(target: string | Descriptor, value: Uint8Array): Promise<void> {
-    const descriptor = this.knownDescriptor(target);
+    const descriptor = await this.ready(() => this.knownDescriptor(target));
     if (descriptor.uuid === CCCD) throw bluetoothError("ERR_BLUETOOTH_DESCRIPTOR_WRITE_NOT_ALLOWED");
-    await this.requireConnected();
     await this.shared.backend.writeDescriptor(this.id, descriptor, value);
   }
 
@@ -404,6 +398,16 @@ export class Device {
       }
     }
     throw bluetoothError("ERR_BLUETOOTH_DESCRIPTOR_NOT_FOUND");
+  }
+
+  private async ready<T>(known: () => T): Promise<T> {
+    try {
+      await this.requireConnected();
+    } catch (error) {
+      if (asBluetoothError(error).code !== "ERR_BLUETOOTH_DISCONNECTED") known();
+      throw error;
+    }
+    return known();
   }
 
   private async requireConnected(): Promise<void> {

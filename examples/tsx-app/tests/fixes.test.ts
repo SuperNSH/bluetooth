@@ -56,6 +56,15 @@ test("a_peer_disconnect_forgets_the_services", async () => {
   expect(device.services).toHaveLength(0);
 });
 
+test("a_lost_connection_wins_over_forgotten_services", async () => {
+  const { backend, device, id } = await connected();
+  await device.discoverServices();
+  backend.simulateDisconnect(id);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  await expectReject(device.read("2a37"), "ERR_BLUETOOTH_DISCONNECTED");
+  await expectReject(device.readDescriptor("2902"), "ERR_BLUETOOTH_DISCONNECTED");
+});
+
 test("the_cccd_cannot_be_written_as_a_descriptor", async () => {
   const { device } = await connected();
   await device.discoverServices();

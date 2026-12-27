@@ -601,12 +601,19 @@ impl Device {
         }
     }
 
+    async fn ready(&self, known: Result<(), BluetoothError>) -> Result<(), BluetoothError> {
+        match self.require_connected().await {
+            Err(error) if error.kind() == ErrorKind::Disconnected => Err(error),
+            connected => known.and(connected),
+        }
+    }
+
     pub async fn read_characteristic(
         &self,
         characteristic: &Characteristic,
     ) -> Result<Vec<u8>, BluetoothError> {
-        self.known_characteristic(&characteristic.service_uuid, &characteristic.uuid)?;
-        self.require_connected().await?;
+        self.ready(self.known_characteristic(&characteristic.service_uuid, &characteristic.uuid))
+            .await?;
         self.shared
             .backend
             .read_characteristic(&self.id, characteristic)
@@ -619,8 +626,8 @@ impl Device {
         data: &[u8],
         write_type: crate::backend::WriteType,
     ) -> Result<(), BluetoothError> {
-        self.known_characteristic(&characteristic.service_uuid, &characteristic.uuid)?;
-        self.require_connected().await?;
+        self.ready(self.known_characteristic(&characteristic.service_uuid, &characteristic.uuid))
+            .await?;
         self.shared
             .backend
             .write_characteristic(&self.id, characteristic, data, write_type)
@@ -631,8 +638,8 @@ impl Device {
         &self,
         characteristic: &Characteristic,
     ) -> Result<broadcast::Receiver<ValueNotification>, BluetoothError> {
-        self.known_characteristic(&characteristic.service_uuid, &characteristic.uuid)?;
-        self.require_connected().await?;
+        self.ready(self.known_characteristic(&characteristic.service_uuid, &characteristic.uuid))
+            .await?;
         self.shared
             .backend
             .subscribe_characteristic(&self.id, characteristic)
@@ -643,8 +650,8 @@ impl Device {
         &self,
         characteristic: &Characteristic,
     ) -> Result<(), BluetoothError> {
-        self.known_characteristic(&characteristic.service_uuid, &characteristic.uuid)?;
-        self.require_connected().await?;
+        self.ready(self.known_characteristic(&characteristic.service_uuid, &characteristic.uuid))
+            .await?;
         self.shared
             .backend
             .unsubscribe_characteristic(&self.id, characteristic)
@@ -655,8 +662,7 @@ impl Device {
         &self,
         descriptor: &Descriptor,
     ) -> Result<Vec<u8>, BluetoothError> {
-        self.known_descriptor(descriptor)?;
-        self.require_connected().await?;
+        self.ready(self.known_descriptor(descriptor)).await?;
         self.shared
             .backend
             .read_descriptor(&self.id, descriptor)
@@ -668,11 +674,10 @@ impl Device {
         descriptor: &Descriptor,
         data: &[u8],
     ) -> Result<(), BluetoothError> {
-        self.known_descriptor(descriptor)?;
+        self.ready(self.known_descriptor(descriptor)).await?;
         if descriptor.uuid.as_str() == CCCD {
             return Err(BluetoothError::new(ErrorKind::DescriptorWriteNotAllowed));
         }
-        self.require_connected().await?;
         self.shared
             .backend
             .write_descriptor(&self.id, descriptor, data)
