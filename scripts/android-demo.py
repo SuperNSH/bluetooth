@@ -45,11 +45,14 @@ def tap(node):
 
 
 def status():
-    seen = [node.get("text", "") for node in nodes()]
-    if "Bluetooth demo" not in seen:
+    shown = [
+        node.get("text") or node.get("content-desc", "")
+        for node in nodes()
+        if node.get("package") == PACKAGE
+    ]
+    if "Bluetooth demo" not in shown:
         return None
-    index = seen.index("Bluetooth demo")
-    return seen[index + 1] if index + 1 < len(seen) else None
+    return next((text for text in shown if text not in ("", "none", "Bluetooth demo")), None)
 
 
 def main():
