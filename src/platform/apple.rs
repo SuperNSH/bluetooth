@@ -1543,7 +1543,7 @@ mod native {
                 let mut devices = Vec::new();
                 if let Some(peripherals) = &peripherals {
                     for peripheral in unsafe { array_items::<_, CBPeripheral>(&**peripherals) } {
-                        devices.extend(unsafe { device_info(&*peripheral) });
+                        devices.extend(unsafe { device_info(&peripheral) });
                     }
                 }
                 Ok(devices)
