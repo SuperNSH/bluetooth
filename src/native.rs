@@ -1,6 +1,5 @@
 use std::{
     collections::{HashMap, VecDeque},
-    future::Future,
     pin::pin,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,

@@ -1329,10 +1329,9 @@ mod native {
                     .convert_byte_array(&payload)
                     .ok()
                     .and_then(|bytes| wire::decode_scan_result(&bytes))
+                    && let Some(sender) = lock(&sink().scan).as_ref()
                 {
-                    if let Some(sender) = lock(&sink().scan).as_ref() {
-                        let _ = sender.send(result);
-                    }
+                    let _ = sender.send(result);
                 }
                 Ok(())
             })

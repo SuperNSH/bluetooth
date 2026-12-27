@@ -322,11 +322,13 @@ mod native {
         let mut handler = QUIET_HANDLER.lock();
         handler
             .get_or_insert_with(|| {
-                let noop: Closure<dyn FnMut(JsValue)> = Closure::own_aborting(|_| ());
+                let noop: JsCallback = Closure::own_aborting(|_| ());
                 js_sys::Function::from(noop.into_js_value())
             })
             .clone()
     }
+
+    type JsCallback = Closure<dyn FnMut(JsValue)>;
 
     struct JsMutex<T>(Mutex<T>);
 
@@ -353,8 +355,8 @@ mod native {
 
     struct PromiseFuture {
         slot: Rc<RefCell<PromiseSlot>>,
-        _on_fulfilled: Closure<dyn FnMut(JsValue)>,
-        _on_rejected: Closure<dyn FnMut(JsValue)>,
+        _on_fulfilled: JsCallback,
+        _on_rejected: JsCallback,
     }
 
     fn promise_future(promise: &js_sys::Promise) -> PromiseFuture {
@@ -363,15 +365,13 @@ mod native {
             waker: None,
         }));
         let fulfilled = Rc::clone(&slot);
-        let on_fulfilled: Closure<dyn FnMut(JsValue)> =
-            Closure::own_aborting(move |value: JsValue| {
-                finish_slot(&fulfilled, Ok(value));
-            });
+        let on_fulfilled: JsCallback = Closure::own_aborting(move |value: JsValue| {
+            finish_slot(&fulfilled, Ok(value));
+        });
         let rejected = Rc::clone(&slot);
-        let on_rejected: Closure<dyn FnMut(JsValue)> =
-            Closure::own_aborting(move |error: JsValue| {
-                finish_slot(&rejected, Err(error));
-            });
+        let on_rejected: JsCallback = Closure::own_aborting(move |error: JsValue| {
+            finish_slot(&rejected, Err(error));
+        });
         let derived = promise.then2(&on_fulfilled, &on_rejected);
         let quiet: QuietPromise = derived.unchecked_into();
         let _ = quiet.quiet_catch(&quiet_handler());
@@ -614,12 +614,12 @@ mod native {
 
     struct WebDevice {
         device: BluetoothDevice,
-        disconnected: Closure<dyn FnMut(JsValue)>,
+        disconnected: JsCallback,
     }
 
     struct Subscription {
         characteristic: BluetoothRemoteGATTCharacteristic,
-        values: Closure<dyn FnMut(JsValue)>,
+        values: JsCallback,
         sender: broadcast::Sender<ValueNotification>,
     }
 
@@ -633,7 +633,7 @@ mod native {
     pub struct WebCentral {
         events: broadcast::Sender<ConnectionEvent>,
         states: broadcast::Sender<AdapterState>,
-        availability: JsMutex<Option<Closure<dyn FnMut(JsValue)>>>,
+        availability: JsMutex<Option<JsCallback>>,
         devices: JsMutex<HashMap<DeviceId, WebDevice>>,
         handles: JsMutex<GattHandles>,
         subscriptions: JsMutex<HashMap<(DeviceId, Uuid, Uuid), Subscription>>,
@@ -736,15 +736,14 @@ mod native {
                 return Ok(());
             }
             let states = self.states.clone();
-            let changed: Closure<dyn FnMut(JsValue)> =
-                Closure::own_aborting(move |event: JsValue| {
-                    let available = js_get(&event, "value").and_then(|value| value.as_bool());
-                    let _ = states.send(if available == Some(true) {
-                        AdapterState::On
-                    } else {
-                        AdapterState::Unsupported
-                    });
+            let changed: JsCallback = Closure::own_aborting(move |event: JsValue| {
+                let available = js_get(&event, "value").and_then(|value| value.as_bool());
+                let _ = states.send(if available == Some(true) {
+                    AdapterState::On
+                } else {
+                    AdapterState::Unsupported
                 });
+            });
             let listener = js_sys::Function::from(changed.as_js_value().clone());
             bluetooth
                 .add_availability_listener("availabilitychanged", &listener)
@@ -769,13 +768,12 @@ mod native {
                 name: device.name(),
             };
             let lost = id.clone();
-            let disconnected: Closure<dyn FnMut(JsValue)> =
-                Closure::own_aborting(move |_: JsValue| {
-                    CENTRAL.forget(&lost);
-                    let _ = CENTRAL
-                        .events
-                        .send(ConnectionEvent::Disconnected(lost.clone()));
-                });
+            let disconnected: JsCallback = Closure::own_aborting(move |_: JsValue| {
+                CENTRAL.forget(&lost);
+                let _ = CENTRAL
+                    .events
+                    .send(ConnectionEvent::Disconnected(lost.clone()));
+            });
             let listener = js_sys::Function::from(disconnected.as_js_value().clone());
             device
                 .add_event_listener("gattserverdisconnected", &listener)
@@ -969,20 +967,18 @@ mod native {
             let receiver = sender.subscribe();
             let notified = characteristic.clone();
             let events = sender.clone();
-            let values: Closure<dyn FnMut(JsValue)> =
-                Closure::own_aborting(move |event: JsValue| {
-                    let value =
-                        js_get(&event, "target").and_then(|target| js_get(&target, "value"));
-                    let value = value.and_then(|value| {
-                        value_bytes(&value, ErrorKind::CharacteristicInvalidDataFormat).ok()
-                    });
-                    if let Some(bytes) = value {
-                        let _ = events.send(ValueNotification {
-                            characteristic: notified.clone(),
-                            value: bytes,
-                        });
-                    }
+            let values: JsCallback = Closure::own_aborting(move |event: JsValue| {
+                let value = js_get(&event, "target").and_then(|target| js_get(&target, "value"));
+                let value = value.and_then(|value| {
+                    value_bytes(&value, ErrorKind::CharacteristicInvalidDataFormat).ok()
                 });
+                if let Some(bytes) = value {
+                    let _ = events.send(ValueNotification {
+                        characteristic: notified.clone(),
+                        value: bytes,
+                    });
+                }
+            });
             let listener = js_sys::Function::from(values.as_js_value().clone());
             handle
                 .add_value_listener("characteristicvaluechanged", &listener)
