@@ -1,6 +1,6 @@
 import type { CentralBackend } from "./backend";
-import { unsupportedBackend } from "./backend";
-import { asBluetoothError, bluetoothError } from "./errors";
+import { asBluetoothError, bluetoothError, type BluetoothError } from "./errors";
+import { rustBackend } from "./rust";
 import type {
   AdapterState,
   Characteristic,
@@ -8,6 +8,7 @@ import type {
   Descriptor,
   DeviceId,
   DeviceInfo,
+  RequestDeviceOptions,
   ScanFilter,
   ScanResult,
   Service,
@@ -15,11 +16,17 @@ import type {
   ValueNotification,
   WriteType,
 } from "./types";
-import { cloneCharacteristic, cloneService, cloneServices, parseUuid } from "./types";
+import { cloneCharacteristic, cloneDescriptor, cloneService, cloneServices, parseUuid } from "./types";
+
+const CCCD = "00002902-0000-1000-8000-00805f9b34fb";
+const CANCEL_TIMEOUT = 5_000;
 
 const NEVER_SETTLES: Promise<never> = new Promise<never>(() => {});
 
-export type ScanStream = AsyncIterable<ScanResult> & { stop(): Promise<void> };
+export type ScanStream = AsyncIterable<ScanResult> & {
+  stop(): Promise<void>;
+  error(): BluetoothError | undefined;
+};
 
 export interface ConnectOptions {
   timeout?: number;
@@ -32,7 +39,13 @@ interface ScanGate {
 }
 
 interface DeviceState {
+  epoch: number;
   services: Service[] | undefined;
+}
+
+function forget(state: DeviceState): void {
+  state.epoch += 1;
+  state.services = undefined;
 }
 
 interface CancelSlot {
@@ -44,6 +57,22 @@ interface CentralShared {
   scan: ScanGate;
   devices: Map<string, DeviceState>;
   connects: Map<string, Set<CancelSlot>>;
+  watching: boolean;
+}
+
+function watchDisconnects(shared: CentralShared): void {
+  if (shared.watching) return;
+  shared.watching = true;
+  void (async () => {
+    try {
+      for await (const event of shared.backend.connectionEvents()) {
+        const state = event.type === "disconnected" ? shared.devices.get(event.id) : undefined;
+        if (state !== undefined) forget(state);
+      }
+    } catch {
+    }
+    shared.watching = false;
+  })();
 }
 
 export class Central {
@@ -55,6 +84,7 @@ export class Central {
       scan: { next: 0, active: null },
       devices: new Map(),
       connects: new Map(),
+      watching: false,
     };
   }
 
@@ -109,6 +139,7 @@ export class Central {
     const shared = this.shared;
     const iterator = results[Symbol.asyncIterator]();
     let done = false;
+    let failure: BluetoothError | undefined;
     const end = async (): Promise<void> => {
       done = true;
       if (shared.scan.active !== generation) return;
@@ -121,10 +152,18 @@ export class Central {
     };
     return {
       stop,
+      error: () => failure,
       [Symbol.asyncIterator]: () => ({
         async next(): Promise<IteratorResult<ScanResult>> {
           if (done) return { value: undefined, done: true };
-          const result = await iterator.next();
+          let result: IteratorResult<ScanResult>;
+          try {
+            result = await iterator.next();
+          } catch (error) {
+            failure = asBluetoothError(error);
+            await end();
+            throw failure;
+          }
           if (result.done) {
             await end();
             return { value: undefined, done: true };
@@ -141,11 +180,17 @@ export class Central {
     return this.shared.backend.systemDevices(uuids);
   }
 
+  async requestDevice(options: RequestDeviceOptions = {}): Promise<DeviceInfo> {
+    const request = this.shared.backend.requestDevice?.bind(this.shared.backend);
+    if (request === undefined) throw bluetoothError("ERR_BLUETOOTH_UNSUPPORTED");
+    return request(options);
+  }
+
   device(id: DeviceId | string): Device {
     const key = id as string;
     let state = this.shared.devices.get(key);
     if (state === undefined) {
-      state = { services: undefined };
+      state = { epoch: 0, services: undefined };
       this.shared.devices.set(key, state);
     }
     return new Device(this.shared, key as DeviceId, state);
@@ -194,9 +239,13 @@ export class Device {
         timeoutSignal.catch(() => {});
         try {
           await Promise.race([attempt, timeoutSignal, cancelSignal]);
+          forget(this.state);
           return;
         } catch (error) {
-          if (error === timedOut || error === cancelled) throw error;
+          if (error === timedOut || error === cancelled) {
+            if (waiting.size <= 1) await this.abandon(attempt);
+            throw error;
+          }
           const coded = asBluetoothError(error);
           if (coded.code === "ERR_BLUETOOTH_CONNECT_FAILED" && coded.status === 133 && attemptsLeft > 1) {
             attemptsLeft -= 1;
@@ -213,6 +262,18 @@ export class Device {
     }
   }
 
+  private async abandon(attempt: Promise<void>): Promise<void> {
+    const backend = this.shared.backend;
+    const cancel = backend.cancelConnect?.bind(backend) ?? backend.disconnect.bind(backend);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const expired = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, CANCEL_TIMEOUT);
+    });
+    const settled = () => attempt.catch(() => {});
+    await Promise.race([cancel(this.id).then(settled, () => {}), expired]);
+    clearTimeout(timer);
+  }
+
   async cancelConnect(): Promise<void> {
     const waiting = this.shared.connects.get(this.id);
     if (waiting === undefined) return;
@@ -220,6 +281,7 @@ export class Device {
   }
 
   async disconnect(): Promise<void> {
+    forget(this.state);
     return this.shared.backend.disconnect(this.id);
   }
 
@@ -236,10 +298,12 @@ export class Device {
   }
 
   async discoverServices(): Promise<Service[]> {
+    watchDisconnects(this.shared);
     if (this.state.services !== undefined) return cloneServices(this.state.services);
+    const epoch = this.state.epoch;
     const services = await this.shared.backend.discoverServices(this.id);
-    this.state.services = cloneServices(services);
-    return cloneServices(this.state.services);
+    if (this.state.epoch === epoch) this.state.services = cloneServices(services);
+    return cloneServices(services);
   }
 
   get services(): Service[] {
@@ -258,38 +322,55 @@ export class Device {
     return this.knownCharacteristic(uuid);
   }
 
-  async read(uuid: string): Promise<Uint8Array> {
-    const characteristic = this.knownCharacteristic(uuid);
+  characteristicIn(serviceUuid: string, uuid: string): Characteristic {
+    const parsed = parseUuid(uuid);
+    const characteristic = this.service(serviceUuid).characteristics.find((candidate) => candidate.uuid === parsed);
+    if (characteristic === undefined) throw bluetoothError("ERR_BLUETOOTH_CHARACTERISTIC_NOT_FOUND");
+    return characteristic;
+  }
+
+  descriptorIn(serviceUuid: string, characteristicUuid: string, uuid: string): Descriptor {
+    const parsed = parseUuid(uuid);
+    const descriptor = this.characteristicIn(serviceUuid, characteristicUuid).descriptors.find(
+      (candidate) => candidate.uuid === parsed,
+    );
+    if (descriptor === undefined) throw bluetoothError("ERR_BLUETOOTH_DESCRIPTOR_NOT_FOUND");
+    return descriptor;
+  }
+
+  async read(target: string | Characteristic): Promise<Uint8Array> {
+    const characteristic = this.knownCharacteristic(target);
     await this.requireConnected();
     return this.shared.backend.readCharacteristic(this.id, characteristic);
   }
 
-  async write(uuid: string, value: Uint8Array, writeType: WriteType = "withResponse"): Promise<void> {
-    const characteristic = this.knownCharacteristic(uuid);
+  async write(target: string | Characteristic, value: Uint8Array, writeType: WriteType = "withResponse"): Promise<void> {
+    const characteristic = this.knownCharacteristic(target);
     await this.requireConnected();
     await this.shared.backend.writeCharacteristic(this.id, characteristic, value, writeType);
   }
 
-  async subscribe(uuid: string): Promise<AsyncIterable<ValueNotification>> {
-    const characteristic = this.knownCharacteristic(uuid);
+  async subscribe(target: string | Characteristic): Promise<AsyncIterable<ValueNotification>> {
+    const characteristic = this.knownCharacteristic(target);
     await this.requireConnected();
     return this.shared.backend.subscribeCharacteristic(this.id, characteristic);
   }
 
-  async unsubscribe(uuid: string): Promise<void> {
-    const characteristic = this.knownCharacteristic(uuid);
+  async unsubscribe(target: string | Characteristic): Promise<void> {
+    const characteristic = this.knownCharacteristic(target);
     await this.requireConnected();
     await this.shared.backend.unsubscribeCharacteristic(this.id, characteristic);
   }
 
-  async readDescriptor(uuid: string): Promise<Uint8Array> {
-    const descriptor = this.knownDescriptor(uuid);
+  async readDescriptor(target: string | Descriptor): Promise<Uint8Array> {
+    const descriptor = this.knownDescriptor(target);
     await this.requireConnected();
     return this.shared.backend.readDescriptor(this.id, descriptor);
   }
 
-  async writeDescriptor(uuid: string, value: Uint8Array): Promise<void> {
-    const descriptor = this.knownDescriptor(uuid);
+  async writeDescriptor(target: string | Descriptor, value: Uint8Array): Promise<void> {
+    const descriptor = this.knownDescriptor(target);
+    if (descriptor.uuid === CCCD) throw bluetoothError("ERR_BLUETOOTH_DESCRIPTOR_WRITE_NOT_ALLOWED");
     await this.requireConnected();
     await this.shared.backend.writeDescriptor(this.id, descriptor, value);
   }
@@ -301,23 +382,25 @@ export class Device {
     return this.state.services;
   }
 
-  private knownCharacteristic(uuid: string): Characteristic {
-    const parsed = parseUuid(uuid);
-    const services = this.discovered();
-    for (const service of services) {
-      const characteristic = service.characteristics.find((candidate) => candidate.uuid === parsed);
+  private knownCharacteristic(target: string | Characteristic): Characteristic {
+    const wanted = typeof target === "string" ? parseUuid(target) : target.uuid;
+    const serviceUuid = typeof target === "string" ? undefined : target.serviceUuid;
+    for (const service of this.discovered()) {
+      if (serviceUuid !== undefined && service.uuid !== serviceUuid) continue;
+      const characteristic = service.characteristics.find((candidate) => candidate.uuid === wanted);
       if (characteristic !== undefined) return cloneCharacteristic(characteristic);
     }
     throw bluetoothError("ERR_BLUETOOTH_CHARACTERISTIC_NOT_FOUND");
   }
 
-  private knownDescriptor(uuid: string): Descriptor {
-    const parsed = parseUuid(uuid);
-    const services = this.discovered();
-    for (const service of services) {
+  private knownDescriptor(target: string | Descriptor): Descriptor {
+    const wanted = typeof target === "string" ? parseUuid(target) : target.uuid;
+    for (const service of this.discovered()) {
+      if (typeof target !== "string" && service.uuid !== target.serviceUuid) continue;
       for (const characteristic of service.characteristics) {
-        const descriptor = characteristic.descriptors.find((candidate) => candidate.uuid === parsed);
-        if (descriptor !== undefined) return { ...descriptor };
+        if (typeof target !== "string" && characteristic.uuid !== target.characteristicUuid) continue;
+        const descriptor = characteristic.descriptors.find((candidate) => candidate.uuid === wanted);
+        if (descriptor !== undefined) return cloneDescriptor(descriptor);
       }
     }
     throw bluetoothError("ERR_BLUETOOTH_DESCRIPTOR_NOT_FOUND");
@@ -331,5 +414,5 @@ export class Device {
 }
 
 export function platformCentral(backend?: CentralBackend): Central {
-  return new Central(backend ?? unsupportedBackend);
+  return new Central(backend ?? rustBackend());
 }

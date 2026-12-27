@@ -9,7 +9,7 @@ import {
 
 export const SERVICE_UUID = "180d";
 export const CHARACTERISTIC_UUID = "2a37";
-export const DESCRIPTOR_UUID = "2902";
+export const DESCRIPTOR_UUID = "2901";
 
 export function deviceId(id: string): DeviceId {
   return id as DeviceId;
