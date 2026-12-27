@@ -13,10 +13,7 @@ use nsh_core::prelude::*;
 #[cfg(not(target_os = "android"))]
 use nsh_permissions::Permission;
 use nsh_permissions::{Permissions, PermissionsError, Status, status_wire_name};
-use tokio::{
-    sync::{Notify, broadcast, oneshot},
-    task::JoinHandle,
-};
+use tokio::sync::{Notify, broadcast, oneshot};
 
 #[cfg(target_os = "android")]
 use crate::android_permissions::{self, system as android};
@@ -204,7 +201,7 @@ impl Events {
 
 struct ScanPump {
     stop: oneshot::Sender<()>,
-    handle: JoinHandle<()>,
+    handle: Task,
 }
 
 struct Inner {
@@ -221,10 +218,10 @@ struct Inner {
     server_gate: tokio::sync::Mutex<()>,
     events_gate: tokio::sync::Mutex<()>,
     events_started: AtomicBool,
-    pumps: Mutex<Vec<JoinHandle<()>>>,
+    pumps: Mutex<Vec<Task>>,
     scan: Mutex<Option<ScanPump>>,
-    subscriptions: Mutex<HashMap<String, JoinHandle<()>>>,
-    server_pump: Mutex<Option<JoinHandle<()>>>,
+    subscriptions: Mutex<HashMap<String, Task>>,
+    server_pump: Mutex<Option<Task>>,
     cancels: Mutex<HashMap<String, u64>>,
 }
 
@@ -1010,13 +1007,96 @@ impl NativeBluetooth {
     }
 }
 
-fn spawn_task<F>(future: F) -> Result<JoinHandle<()>, BluetoothError>
+#[cfg(not(target_family = "wasm"))]
+type Task = tokio::task::JoinHandle<()>;
+
+#[cfg(not(target_family = "wasm"))]
+fn spawn_task<F>(future: F) -> Result<Task, BluetoothError>
 where
     F: Future<Output = ()> + Send + 'static,
 {
     tokio::runtime::Handle::try_current()
         .map(|handle| handle.spawn(future))
         .map_err(|_| BluetoothError::new(ErrorKind::Backend))
+}
+
+#[cfg(target_family = "wasm")]
+use web_task::{Task, spawn_task};
+
+#[cfg(target_family = "wasm")]
+mod web_task {
+    use std::{
+        future::{Future, pending},
+        pin::Pin,
+        sync::{
+            Arc, Mutex, PoisonError,
+            atomic::{AtomicBool, Ordering},
+        },
+        task::{Context, Poll},
+    };
+
+    use tokio::sync::oneshot;
+
+    use crate::BluetoothError;
+
+    pub(super) struct Task {
+        abort: Mutex<Option<oneshot::Sender<()>>>,
+        finished: Arc<AtomicBool>,
+        done: oneshot::Receiver<()>,
+    }
+
+    impl Task {
+        pub(super) fn abort(&self) {
+            let abort = self
+                .abort
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(abort) = abort {
+                let _ = abort.send(());
+            }
+        }
+
+        pub(super) fn is_finished(&self) -> bool {
+            self.finished.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Future for Task {
+        type Output = ();
+
+        fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
+            Pin::new(&mut self.done).poll(context).map(|_| ())
+        }
+    }
+
+    pub(super) fn spawn_task<F>(future: F) -> Result<Task, BluetoothError>
+    where
+        F: Future<Output = ()> + 'static,
+    {
+        let (abort, aborted) = oneshot::channel::<()>();
+        let (finish, done) = oneshot::channel();
+        let finished = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&finished);
+        wasm_bindgen_futures::spawn_local(async move {
+            tokio::select! {
+                biased;
+                () = async {
+                    if aborted.await.is_err() {
+                        pending::<()>().await;
+                    }
+                } => {}
+                () = future => {}
+            }
+            flag.store(true, Ordering::SeqCst);
+            let _ = finish.send(());
+        });
+        Ok(Task {
+            abort: Mutex::new(Some(abort)),
+            finished,
+            done,
+        })
+    }
 }
 
 async fn adapter_pump(mut receiver: broadcast::Receiver<AdapterState>, events: Arc<Events>) {

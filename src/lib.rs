@@ -1,6 +1,7 @@
 mod android_permissions;
 mod backend;
 mod central;
+mod clock;
 mod error;
 mod fake;
 mod gatt_value;

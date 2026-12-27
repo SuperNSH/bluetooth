@@ -13,6 +13,7 @@ use crate::backend::{
     AdapterState, CentralBackend, Characteristic, ConnectionEvent, Descriptor, DeviceId,
     DeviceInfo, RequestDeviceOptions, ScanFilter, ScanResult, Service, Uuid, ValueNotification,
 };
+use crate::clock;
 use crate::error::{BluetoothError, ErrorKind};
 use crate::gatt_value::CCCD;
 
@@ -397,23 +398,20 @@ impl Device {
         self.shared.apply_disconnects();
         let (cancel_sender, mut cancel_receiver) = oneshot::channel::<()>();
         let _slot = CancelSlot::register(&self.shared, &self.id, cancel_sender);
-        let deadline = options
-            .timeout
-            .map(|timeout| tokio::time::Instant::now() + timeout);
+        let mut expired = std::pin::pin!(async {
+            match options.timeout {
+                Some(timeout) => clock::sleep(timeout).await,
+                None => std::future::pending().await,
+            }
+        });
         let mut remaining = options.max_attempts.max(1);
         loop {
             let outcome = {
                 let attempt = self.shared.backend.connect(&self.id);
-                let expired = async {
-                    match deadline {
-                        Some(deadline) => tokio::time::sleep_until(deadline).await,
-                        None => std::future::pending().await,
-                    }
-                };
                 tokio::select! {
                     outcome = attempt => Ok(outcome),
                     _ = &mut cancel_receiver => Err(ErrorKind::Cancelled),
-                    _ = expired => Err(ErrorKind::Timeout),
+                    () = &mut expired => Err(ErrorKind::Timeout),
                 }
             };
             let outcome = match outcome {
@@ -448,9 +446,10 @@ impl Device {
             .get(&self.id)
             .is_some_and(|waiting| waiting.len() > 1);
         if !others {
-            let _ =
-                tokio::time::timeout(CANCEL_TIMEOUT, self.shared.backend.cancel_connect(&self.id))
-                    .await;
+            tokio::select! {
+                _ = self.shared.backend.cancel_connect(&self.id) => {}
+                () = clock::sleep(CANCEL_TIMEOUT) => {}
+            }
         }
     }
 
