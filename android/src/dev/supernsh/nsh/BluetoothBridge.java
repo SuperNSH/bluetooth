@@ -151,11 +151,7 @@ public final class BluetoothBridge {
                             || state == BluetoothAdapter.STATE_TURNING_OFF) {
                         new Thread(BluetoothBridge::releaseAfterAdapterOff).start();
                     } else if (state == BluetoothAdapter.STATE_ON) {
-                        synchronized (SERVER_LOCK) {
-                            if (!advertising.get()) {
-                                restoreNameLocked();
-                            }
-                        }
+                        new Thread(BluetoothBridge::restoreAfterAdapterOn).start();
                     }
                     safeOnAdapterState(state);
                 }
@@ -200,6 +196,14 @@ public final class BluetoothBridge {
         try {
             onScanFailed(status);
         } catch (UnsatisfiedLinkError ignored) {
+        }
+    }
+
+    private static void restoreAfterAdapterOn() {
+        synchronized (SERVER_LOCK) {
+            if (!advertising.get()) {
+                restoreNameLocked();
+            }
         }
     }
 
