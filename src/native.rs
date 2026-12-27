@@ -1063,10 +1063,10 @@ mod web_task {
     }
 
     impl Future for Task {
-        type Output = ();
+        type Output = Result<(), oneshot::error::RecvError>;
 
-        fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
-            Pin::new(&mut self.done).poll(context).map(|_| ())
+        fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+            Pin::new(&mut self.done).poll(context)
         }
     }
 
