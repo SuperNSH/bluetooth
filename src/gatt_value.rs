@@ -1,5 +1,15 @@
 pub(crate) const CCCD: &str = "00002902-0000-1000-8000-00805f9b34fb";
 
+#[cfg(any(
+    test,
+    target_vendor = "apple",
+    target_os = "windows",
+    target_os = "linux"
+))]
+pub(crate) fn is_automatic_descriptor(uuid: &str) -> bool {
+    uuid == CCCD || uuid == "00002900-0000-1000-8000-00805f9b34fb"
+}
+
 #[cfg(any(test, target_vendor = "apple", target_os = "linux"))]
 pub(crate) fn write_at(value: &mut Vec<u8>, offset: usize, data: &[u8]) -> bool {
     if offset > value.len() {
@@ -10,7 +20,6 @@ pub(crate) fn write_at(value: &mut Vec<u8>, offset: usize, data: &[u8]) -> bool 
     true
 }
 
-#[cfg(any(test, target_os = "windows", target_os = "linux"))]
 pub(crate) fn manufacturer_data(company_id: u16, data: &[u8]) -> Vec<u8> {
     let mut bytes = company_id.to_le_bytes().to_vec();
     bytes.extend_from_slice(data);
@@ -41,6 +50,17 @@ mod tests {
         let mut value = b"ab".to_vec();
         assert!(!write_at(&mut value, 3, b"x"));
         assert_eq!(value, b"ab");
+    }
+
+    #[test]
+    fn the_stack_makes_the_subscription_and_extended_property_descriptors() {
+        assert!(is_automatic_descriptor(CCCD));
+        assert!(is_automatic_descriptor(
+            "00002900-0000-1000-8000-00805f9b34fb"
+        ));
+        assert!(!is_automatic_descriptor(
+            "00002901-0000-1000-8000-00805f9b34fb"
+        ));
     }
 
     #[test]
