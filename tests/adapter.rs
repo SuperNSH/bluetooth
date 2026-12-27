@@ -45,6 +45,7 @@ fn heart_rate_services() -> Vec<Service> {
                 uuid: Uuid::parse("2902").unwrap(),
                 characteristic_uuid: Uuid::parse("2A37").unwrap(),
                 service_uuid: Uuid::parse("180D").unwrap(),
+                value: None,
             }],
             value: Some(vec![6, 66]),
         }],
@@ -439,7 +440,7 @@ async fn unsupported_platform_codes_every_call() {
         resolves(server.requests()).await.unwrap_err().code(),
         "ERR_BLUETOOTH_UNSUPPORTED"
     );
-    assert!(!server.is_advertising());
+    assert!(!server.is_advertising().await);
 }
 
 #[tokio::test]

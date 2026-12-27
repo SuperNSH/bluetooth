@@ -5,10 +5,16 @@ use tokio::sync::broadcast;
 use crate::backend::{AdvertiseOptions, GattRequest, ServerBackend, Service, Uuid};
 use crate::error::{BluetoothError, ErrorKind};
 
-#[derive(Default)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Advertising {
+    Idle,
+    Starting(u64),
+    On(u64),
+}
+
 struct AdvertiseGate {
     next: u64,
-    active: Option<u64>,
+    state: Advertising,
 }
 
 pub struct Server {
@@ -20,7 +26,10 @@ impl Server {
     pub fn new(backend: Arc<dyn ServerBackend>) -> Self {
         Self {
             backend,
-            advertising: Mutex::new(AdvertiseGate::default()),
+            advertising: Mutex::new(AdvertiseGate {
+                next: 0,
+                state: Advertising::Idle,
+            }),
         }
     }
 
@@ -46,14 +55,15 @@ impl Server {
     }
 
     pub async fn advertise(&self, options: AdvertiseOptions) -> Result<(), BluetoothError> {
+        self.is_advertising().await;
         let generation = {
             let mut gate = self.gate();
-            if gate.active.is_some() {
+            if gate.state != Advertising::Idle {
                 return Err(BluetoothError::new(ErrorKind::InProgress));
             }
             let generation = gate.next;
             gate.next += 1;
-            gate.active = Some(generation);
+            gate.state = Advertising::Starting(generation);
             generation
         };
         let mut slot = AdvertiseSlot {
@@ -73,13 +83,27 @@ impl Server {
     pub async fn stop_advertising(&self) -> Result<(), BluetoothError> {
         let result = self.backend.stop_advertising().await;
         if result.is_ok() {
-            self.gate().active = None;
+            self.gate().state = Advertising::Idle;
         }
         result
     }
 
-    pub fn is_advertising(&self) -> bool {
-        self.gate().active.is_some()
+    pub async fn is_advertising(&self) -> bool {
+        let state = self.gate().state;
+        match state {
+            Advertising::Idle => false,
+            Advertising::Starting(_) => true,
+            Advertising::On(generation) => {
+                if !matches!(self.backend.is_advertising().await, Ok(false)) {
+                    return true;
+                }
+                let mut gate = self.gate();
+                if gate.state == Advertising::On(generation) {
+                    gate.state = Advertising::Idle;
+                }
+                false
+            }
+        }
     }
 
     pub async fn set_characteristic_value(
@@ -117,8 +141,10 @@ impl AdvertiseSlot<'_> {
     fn keep(&mut self) {
         self.armed = false;
         let mut gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
-        if gate.active.is_none() {
-            gate.active = Some(self.generation);
+        if matches!(gate.state, Advertising::Idle)
+            || gate.state == Advertising::Starting(self.generation)
+        {
+            gate.state = Advertising::On(self.generation);
         }
     }
 }
@@ -127,8 +153,8 @@ impl Drop for AdvertiseSlot<'_> {
     fn drop(&mut self) {
         if self.armed {
             let mut gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
-            if gate.active == Some(self.generation) {
-                gate.active = None;
+            if gate.state == Advertising::Starting(self.generation) {
+                gate.state = Advertising::Idle;
             }
         }
     }
@@ -188,9 +214,9 @@ mod tests {
     #[tokio::test]
     async fn one_advertisement_at_a_time() {
         let (_fake, server) = served().await;
-        assert!(!server.is_advertising());
+        assert!(!server.is_advertising().await);
         server.advertise(AdvertiseOptions::default()).await.unwrap();
-        assert!(server.is_advertising());
+        assert!(server.is_advertising().await);
         let error = server
             .advertise(AdvertiseOptions::default())
             .await
@@ -198,7 +224,25 @@ mod tests {
         assert_eq!(error.code(), "ERR_BLUETOOTH_IN_PROGRESS");
         server.stop_advertising().await.unwrap();
         server.stop_advertising().await.unwrap();
-        assert!(!server.is_advertising());
+        assert!(!server.is_advertising().await);
+    }
+
+    #[tokio::test]
+    async fn an_advertisement_the_platform_dropped_is_not_reported() {
+        let (fake, server) = served().await;
+        server.advertise(AdvertiseOptions::default()).await.unwrap();
+        fake.simulate_advertising_stopped();
+        assert!(!server.is_advertising().await);
+        server.advertise(AdvertiseOptions::default()).await.unwrap();
+        assert!(server.is_advertising().await);
+    }
+
+    #[tokio::test]
+    async fn advertising_again_after_the_platform_dropped_it_is_not_in_progress() {
+        let (fake, server) = served().await;
+        server.advertise(AdvertiseOptions::default()).await.unwrap();
+        fake.simulate_advertising_stopped();
+        server.advertise(AdvertiseOptions::default()).await.unwrap();
     }
 
     #[tokio::test]
@@ -213,7 +257,7 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.code(), "ERR_BLUETOOTH_ADVERTISE_FAILED");
-        assert!(!server.is_advertising());
+        assert!(!server.is_advertising().await);
         server.advertise(AdvertiseOptions::default()).await.unwrap();
     }
 
@@ -272,7 +316,7 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.code(), "ERR_BLUETOOTH_UNSUPPORTED");
-        assert!(!server.is_advertising());
+        assert!(!server.is_advertising().await);
     }
 
     struct GatedServer {
@@ -314,7 +358,8 @@ mod tests {
         fn is_advertising(
             &self,
         ) -> crate::backend::BackendFuture<'_, Result<bool, BluetoothError>> {
-            Box::pin(ready(Ok(false)))
+            let started = *self.start_gate.borrow();
+            Box::pin(ready(Ok(started)))
         }
         fn set_characteristic_value(
             &self,
@@ -352,7 +397,7 @@ mod tests {
             let mut call = std::pin::pin!(server.advertise(AdvertiseOptions::default()));
             let _ = tokio::time::timeout(Duration::from_millis(25), call.as_mut()).await;
         }
-        assert!(!server.is_advertising());
+        assert!(!server.is_advertising().await);
         match tokio::time::timeout(
             Duration::from_millis(25),
             server.advertise(AdvertiseOptions::default()),
@@ -375,13 +420,13 @@ mod tests {
         }));
         let mut call = std::pin::pin!(server.advertise(AdvertiseOptions::default()));
         let _ = tokio::time::timeout(Duration::from_millis(25), call.as_mut()).await;
-        assert!(server.is_advertising());
+        assert!(server.is_advertising().await);
         server.stop_advertising().await.unwrap();
-        assert!(!server.is_advertising());
+        assert!(!server.is_advertising().await);
         gate_tx.send(true).unwrap();
         call.await.unwrap();
         assert!(
-            server.is_advertising(),
+            server.is_advertising().await,
             "a start that completes after a stop must re-assert the claim"
         );
     }

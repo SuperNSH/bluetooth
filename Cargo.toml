@@ -79,7 +79,9 @@ objc2-core-bluetooth = { version = "0.3.2", default-features = false, features =
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.22.4"
+libc = "0.2.191"
 ndk-context = "0.1.1"
+nsh-platform-android = { version = "0.11.1", default-features = false }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62.2", features = [

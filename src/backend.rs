@@ -160,6 +160,35 @@ impl ScanFilter {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DeviceFilter {
+    pub service_uuids: Vec<Uuid>,
+    pub name: Option<String>,
+    pub name_prefix: Option<String>,
+}
+
+impl DeviceFilter {
+    pub(crate) fn matches(&self, name: Option<&str>, service_uuids: &[Uuid]) -> bool {
+        self.service_uuids
+            .iter()
+            .all(|uuid| service_uuids.contains(uuid))
+            && self
+                .name
+                .as_deref()
+                .is_none_or(|wanted| name == Some(wanted))
+            && self
+                .name_prefix
+                .as_deref()
+                .is_none_or(|prefix| name.is_some_and(|name| name.starts_with(prefix)))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RequestDeviceOptions {
+    pub filters: Vec<DeviceFilter>,
+    pub optional_services: Vec<Uuid>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Service {
     pub uuid: Uuid,
@@ -182,6 +211,7 @@ pub struct Descriptor {
     pub uuid: Uuid,
     pub characteristic_uuid: Uuid,
     pub service_uuid: Uuid,
+    pub value: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -241,6 +271,19 @@ pub trait CentralBackend: Send + Sync {
 
     fn stop_scan(&self) -> BackendFuture<'_, Result<(), BluetoothError>>;
 
+    fn take_scan_error(&self) -> Option<BluetoothError> {
+        None
+    }
+
+    fn request_device(
+        &self,
+        _options: RequestDeviceOptions,
+    ) -> BackendFuture<'_, Result<DeviceInfo, BluetoothError>> {
+        Box::pin(std::future::ready(Err(BluetoothError::new(
+            ErrorKind::Unsupported,
+        ))))
+    }
+
     fn system_devices(
         &self,
         service_uuids: &[Uuid],
@@ -249,6 +292,10 @@ pub trait CentralBackend: Send + Sync {
     fn connect(&self, id: &DeviceId) -> BackendFuture<'_, Result<(), BluetoothError>>;
 
     fn disconnect(&self, id: &DeviceId) -> BackendFuture<'_, Result<(), BluetoothError>>;
+
+    fn cancel_connect(&self, id: &DeviceId) -> BackendFuture<'_, Result<(), BluetoothError>> {
+        self.disconnect(id)
+    }
 
     fn is_connected(&self, id: &DeviceId) -> BackendFuture<'_, Result<bool, BluetoothError>>;
 
