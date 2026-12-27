@@ -10,7 +10,12 @@ pub(crate) fn is_automatic_descriptor(uuid: &str) -> bool {
     uuid == CCCD || uuid == "00002900-0000-1000-8000-00805f9b34fb"
 }
 
-#[cfg(any(test, target_vendor = "apple", target_os = "linux"))]
+#[cfg(any(
+    test,
+    target_vendor = "apple",
+    target_os = "windows",
+    target_os = "linux"
+))]
 pub(crate) fn write_at(value: &mut Vec<u8>, offset: usize, data: &[u8]) -> bool {
     if offset > value.len() {
         return false;

@@ -4,6 +4,60 @@ use crate::backend::{AdapterState, CentralBackend, DeviceId, ServerBackend, Uuid
 use crate::error::ErrorKind;
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn scan_stop_kind(error: i32) -> ErrorKind {
+    match error {
+        1 | 7 => ErrorKind::PoweredOff,
+        5 | 8 => ErrorKind::Unauthorized,
+        6 | 9 => ErrorKind::Unsupported,
+        _ => ErrorKind::ScanStartFailed,
+    }
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[derive(Debug, PartialEq, Eq)]
+struct PresentationFormat {
+    format: u8,
+    exponent: i8,
+    unit: u16,
+    namespace: u8,
+    description: u16,
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[derive(Debug, PartialEq, Eq)]
+enum ServedDescriptor {
+    Automatic,
+    UserDescription(String),
+    PresentationFormat(PresentationFormat),
+    Static,
+}
+
+#[cfg(any(test, target_os = "windows"))]
+fn served_descriptor(uuid: &str, value: &[u8]) -> Result<ServedDescriptor, ErrorKind> {
+    if crate::gatt_value::is_automatic_descriptor(uuid) {
+        return Ok(ServedDescriptor::Automatic);
+    }
+    match uuid {
+        "00002901-0000-1000-8000-00805f9b34fb" => String::from_utf8(value.to_vec())
+            .map(ServedDescriptor::UserDescription)
+            .map_err(|_| ErrorKind::ServerFailed),
+        "00002904-0000-1000-8000-00805f9b34fb" => match value {
+            &[format, exponent, unit_low, unit_high, namespace, low, high] => {
+                Ok(ServedDescriptor::PresentationFormat(PresentationFormat {
+                    format,
+                    exponent: exponent as i8,
+                    unit: u16::from_le_bytes([unit_low, unit_high]),
+                    namespace,
+                    description: u16::from_le_bytes([low, high]),
+                }))
+            }
+            _ => Err(ErrorKind::ServerFailed),
+        },
+        _ => Ok(ServedDescriptor::Static),
+    }
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn radio_state_to_adapter_state(state: i32) -> AdapterState {
     match state {
         1 => AdapterState::On,
@@ -105,8 +159,9 @@ mod native {
     use tokio::sync::{broadcast, watch};
 
     use super::{
-        address_device_id, device_address, gatt_status_to_kind, i16_to_i8,
-        radio_state_to_adapter_state, u128_to_uuid, uuid_to_u128, winrt_error_to_kind,
+        PresentationFormat, ServedDescriptor, address_device_id, device_address,
+        gatt_status_to_kind, i16_to_i8, radio_state_to_adapter_state, scan_stop_kind,
+        served_descriptor, u128_to_uuid, uuid_to_u128, winrt_error_to_kind,
     };
 
     use crate::backend::{
@@ -116,20 +171,18 @@ mod native {
         Uuid, ValueNotification, WriteType,
     };
     use crate::error::{BluetoothError, ErrorKind};
+    use crate::gatt_value::{self, write_at};
 
     use windows::Devices::Bluetooth::Advertisement::{
-        BluetoothLEAdvertisement, BluetoothLEAdvertisementPublisher,
-        BluetoothLEAdvertisementPublisherStatus,
-        BluetoothLEAdvertisementPublisherStatusChangedEventArgs,
         BluetoothLEAdvertisementReceivedEventArgs, BluetoothLEAdvertisementWatcher,
-        BluetoothLEScanningMode,
+        BluetoothLEAdvertisementWatcherStoppedEventArgs, BluetoothLEScanningMode,
     };
     use windows::Devices::Bluetooth::GenericAttributeProfile::{
         GattCharacteristic, GattCharacteristicProperties,
         GattClientCharacteristicConfigurationDescriptorValue, GattCommunicationStatus,
-        GattDescriptor, GattDeviceService, GattLocalCharacteristic,
-        GattLocalCharacteristicParameters, GattReadRequestedEventArgs, GattServiceProvider,
-        GattServiceProviderAdvertisementStatus,
+        GattDescriptor, GattDeviceService, GattDeviceServicesResult, GattLocalCharacteristic,
+        GattLocalCharacteristicParameters, GattLocalDescriptorParameters, GattPresentationFormat,
+        GattReadRequestedEventArgs, GattServiceProvider, GattServiceProviderAdvertisementStatus,
         GattServiceProviderAdvertisementStatusChangedEventArgs,
         GattServiceProviderAdvertisingParameters, GattSession, GattValueChangedEventArgs,
         GattWriteOption, GattWriteRequestedEventArgs,
@@ -137,6 +190,7 @@ mod native {
     use windows::Devices::Bluetooth::{
         BluetoothAdapter, BluetoothCacheMode, BluetoothConnectionStatus, BluetoothLEDevice,
     };
+    use windows::Devices::Enumeration::DeviceInformation;
     use windows::Devices::Radios::Radio;
     use windows::Foundation::TypedEventHandler;
     use windows::Storage::Streams::{DataReader, DataWriter, IBuffer};
@@ -226,6 +280,9 @@ mod native {
         radio: Option<Radio>,
         radio_token: Option<i64>,
         scan: Option<ActiveScan>,
+        scan_error: Option<BluetoothError>,
+        scan_generation: u64,
+        cancels: HashMap<u64, u64>,
         devices: HashMap<u64, ConnectedDevice>,
         known: HashMap<u64, KnownDevice>,
         state_tx: broadcast::Sender<AdapterState>,
@@ -235,19 +292,65 @@ mod native {
     struct ActiveScan {
         watcher: BluetoothLEAdvertisementWatcher,
         token: i64,
+        stopped_token: i64,
+        generation: u64,
+        results: Arc<Mutex<Option<broadcast::Sender<ScanResult>>>>,
     }
 
     impl Drop for ActiveScan {
         fn drop(&mut self) {
+            let _ = self.watcher.RemoveStopped(self.stopped_token);
             let _ = self.watcher.Stop();
             let _ = self.watcher.RemoveReceived(self.token);
+            lock(&self.results).take();
         }
+    }
+
+    struct PendingLink {
+        device: Option<BluetoothLEDevice>,
+        session: Option<GattSession>,
+    }
+
+    impl Drop for PendingLink {
+        fn drop(&mut self) {
+            if let Some(session) = self.session.take() {
+                let _ = session.Close();
+            }
+            if let Some(device) = self.device.take() {
+                let _ = device.Close();
+            }
+        }
+    }
+
+    async fn cached_services(device: &BluetoothLEDevice) -> Vec<Uuid> {
+        let Ok(operation) = device.GetGattServicesWithCacheModeAsync(BluetoothCacheMode::Cached)
+        else {
+            return Vec::new();
+        };
+        let Ok(result) = race!(operation, GATT_OP_TIMEOUT) else {
+            return Vec::new();
+        };
+        service_uuids_of(&result)
+    }
+
+    fn service_uuids_of(result: &GattDeviceServicesResult) -> Vec<Uuid> {
+        let mut uuids = Vec::new();
+        if let Ok(view) = result.Services() {
+            for index in 0..view.Size().unwrap_or(0) {
+                let Ok(service) = view.GetAt(index) else {
+                    continue;
+                };
+                if let Some(uuid) = service.Uuid().ok().and_then(uuid_of) {
+                    uuids.push(uuid);
+                }
+            }
+        }
+        uuids
     }
 
     #[derive(Default)]
     struct KnownDevice {
         name: Option<String>,
-        service_uuids: Vec<Uuid>,
         rssi: Option<i8>,
     }
 
@@ -257,9 +360,9 @@ mod native {
         connection_token: i64,
         pdu_token: i64,
         services: HashMap<Uuid, GattDeviceService>,
-        characteristics: HashMap<Uuid, (Uuid, GattCharacteristic)>,
-        descriptors: HashMap<(Uuid, Uuid), GattDescriptor>,
-        notify: HashMap<Uuid, NotifySub>,
+        characteristics: HashMap<(Uuid, Uuid), GattCharacteristic>,
+        descriptors: HashMap<(Uuid, Uuid, Uuid), GattDescriptor>,
+        notify: HashMap<(Uuid, Uuid), NotifySub>,
         notify_gate: Arc<tokio::sync::Mutex<()>>,
         discovered: Vec<Service>,
         mtu: u16,
@@ -304,6 +407,9 @@ mod native {
                     radio: None,
                     radio_token: None,
                     scan: None,
+                    scan_error: None,
+                    scan_generation: 0,
+                    cancels: HashMap::new(),
                     devices: HashMap::new(),
                     known: HashMap::new(),
                     state_tx: broadcast::channel(CHANNEL_CAPACITY).0,
@@ -315,18 +421,18 @@ mod native {
         fn gatt_characteristic(
             &self,
             address: u64,
-            uuid: &Uuid,
-        ) -> Result<(GattCharacteristic, Uuid), BluetoothError> {
+            characteristic: &Characteristic,
+        ) -> Result<GattCharacteristic, BluetoothError> {
             let shared = lock(&self.shared);
             let entry = shared
                 .devices
                 .get(&address)
                 .ok_or_else(|| BluetoothError::new(ErrorKind::DeviceNotConnected))?;
-            let (service_uuid, characteristic) = entry
+            entry
                 .characteristics
-                .get(uuid)
-                .ok_or_else(|| BluetoothError::new(ErrorKind::CharacteristicNotFound))?;
-            Ok((characteristic.clone(), service_uuid.clone()))
+                .get(&attribute_key(characteristic))
+                .cloned()
+                .ok_or_else(|| BluetoothError::new(ErrorKind::CharacteristicNotFound))
         }
 
         fn gatt_descriptor(
@@ -342,12 +448,20 @@ mod native {
             entry
                 .descriptors
                 .get(&(
+                    descriptor.service_uuid.clone(),
                     descriptor.characteristic_uuid.clone(),
                     descriptor.uuid.clone(),
                 ))
                 .cloned()
                 .ok_or_else(|| BluetoothError::new(ErrorKind::DescriptorNotFound))
         }
+    }
+
+    fn attribute_key(characteristic: &Characteristic) -> (Uuid, Uuid) {
+        (
+            characteristic.service_uuid.clone(),
+            characteristic.uuid.clone(),
+        )
     }
 
     async fn radio(shared: &Arc<Mutex<Shared>>) -> Result<Radio, BluetoothError> {
@@ -397,9 +511,12 @@ mod native {
             if let Ok(sections) = advertisement.ManufacturerData()
                 && sections.Size().unwrap_or(0) > 0
                 && let Ok(section) = sections.GetAt(0)
+                && let Ok(company) = section.CompanyId()
                 && let Ok(data) = section.Data()
             {
-                manufacturer_data = buffer_bytes(&data).ok();
+                manufacturer_data = buffer_bytes(&data)
+                    .ok()
+                    .map(|data| gatt_value::manufacturer_data(company, &data));
             }
             if let Ok(uuids) = advertisement.ServiceUuids() {
                 for index in 0..uuids.Size().unwrap_or(0) {
@@ -452,17 +569,24 @@ mod native {
         ) -> BackendFuture<'_, Result<broadcast::Receiver<ScanResult>, BluetoothError>> {
             let shared = Arc::clone(&self.shared);
             Box::pin(async move {
-                if lock(&shared).scan.is_some() {
-                    return Err(BluetoothError::new(ErrorKind::InProgress));
-                }
+                let generation = {
+                    let mut shared = lock(&shared);
+                    if shared.scan.is_some() {
+                        return Err(BluetoothError::new(ErrorKind::InProgress));
+                    }
+                    shared.scan_error = None;
+                    shared.scan_generation += 1;
+                    shared.scan_generation
+                };
                 let start_failed = || BluetoothError::new(ErrorKind::ScanStartFailed);
                 let watcher = BluetoothLEAdvertisementWatcher::new().map_err(|_| start_failed())?;
                 watcher
                     .SetScanningMode(BluetoothLEScanningMode::Active)
                     .map_err(|_| start_failed())?;
-                let (tx, _) = broadcast::channel(CHANNEL_CAPACITY);
+                let (tx, receiver) = broadcast::channel(CHANNEL_CAPACITY);
+                let results = Arc::new(Mutex::new(Some(tx)));
                 let weak = Arc::downgrade(&shared);
-                let handler_tx = tx.clone();
+                let handler_results = Arc::clone(&results);
                 let handler_filter = filter.clone();
                 let handler = TypedEventHandler::<
                     BluetoothLEAdvertisementWatcher,
@@ -483,30 +607,63 @@ mod native {
                             if let Some(name) = &result.advertisement.local_name {
                                 known.name = Some(name.clone());
                             }
-                            for uuid in &result.advertisement.service_uuids {
-                                if !known.service_uuids.contains(uuid) {
-                                    known.service_uuids.push(uuid.clone());
-                                }
-                            }
                             known.rssi = result.rssi;
                         }
-                        let _ = handler_tx.send(result);
+                        if let Some(tx) = lock(&handler_results).as_ref() {
+                            let _ = tx.send(result);
+                        }
                     }
                     Ok(())
                 });
                 let token = watcher.Received(&handler).map_err(|_| start_failed())?;
-                if let Err(_error) = watcher.Start() {
-                    let _ = watcher.RemoveReceived(token);
+                let weak = Arc::downgrade(&shared);
+                let stopped_handler = TypedEventHandler::<
+                    BluetoothLEAdvertisementWatcher,
+                    BluetoothLEAdvertisementWatcherStoppedEventArgs,
+                >::new(move |_sender, args| {
+                    let Some(shared) = weak.upgrade() else {
+                        return Ok(());
+                    };
+                    let code = args
+                        .as_ref()
+                        .and_then(|args| args.Error().ok())
+                        .map_or(4, |error| error.0);
+                    let ended = {
+                        let mut shared = lock(&shared);
+                        if shared
+                            .scan
+                            .as_ref()
+                            .is_some_and(|scan| scan.generation == generation)
+                        {
+                            shared.scan_error = Some(
+                                BluetoothError::new(scan_stop_kind(code))
+                                    .with_status(i64::from(code)),
+                            );
+                            shared.scan.take()
+                        } else {
+                            None
+                        }
+                    };
+                    drop(ended);
+                    Ok(())
+                });
+                let stopped_token = watcher
+                    .Stopped(&stopped_handler)
+                    .map_err(|_| start_failed())?;
+                let scan = ActiveScan {
+                    watcher: watcher.clone(),
+                    token,
+                    stopped_token,
+                    generation,
+                    results,
+                };
+                let replaced = lock(&shared).scan.replace(scan);
+                drop(replaced);
+                if watcher.Start().is_err() {
+                    let failed = lock(&shared).scan.take();
+                    drop(failed);
                     return Err(start_failed());
                 }
-                let receiver = tx.subscribe();
-                let scan = ActiveScan { watcher, token };
-                let mut shared = lock(&shared);
-                if shared.scan.is_some() {
-                    drop(scan);
-                    return Err(BluetoothError::new(ErrorKind::InProgress));
-                }
-                shared.scan = Some(scan);
                 Ok(receiver)
             })
         }
@@ -514,37 +671,57 @@ mod native {
         fn stop_scan(&self) -> BackendFuture<'_, Result<(), BluetoothError>> {
             let shared = Arc::clone(&self.shared);
             Box::pin(async move {
-                lock(&shared).scan.take();
+                let scan = lock(&shared).scan.take();
+                drop(scan);
                 Ok(())
             })
+        }
+
+        fn take_scan_error(&self) -> Option<BluetoothError> {
+            lock(&self.shared).scan_error.take()
         }
 
         fn system_devices(
             &self,
             service_uuids: &[Uuid],
         ) -> BackendFuture<'_, Result<Vec<DeviceInfo>, BluetoothError>> {
-            let shared = Arc::clone(&self.shared);
             let service_uuids = service_uuids.to_vec();
             Box::pin(async move {
-                let shared = lock(&shared);
+                let selector = BluetoothLEDevice::GetDeviceSelectorFromConnectionStatus(
+                    BluetoothConnectionStatus::Connected,
+                )
+                .map_err(winrt_err)?;
+                let found = race!(
+                    DeviceInformation::FindAllAsyncAqsFilter(&selector).map_err(winrt_err)?,
+                    GATT_OP_TIMEOUT
+                )?;
                 let mut devices = Vec::new();
-                for (address, known) in &shared.known {
-                    let advertised_match = known
-                        .service_uuids
-                        .iter()
-                        .any(|uuid| service_uuids.contains(uuid));
-                    let discovered_match = shared.devices.get(address).is_some_and(|entry| {
-                        entry
-                            .discovered
+                for index in 0..found.Size().map_err(winrt_err)? {
+                    let Ok(id) = found.GetAt(index).and_then(|information| information.Id()) else {
+                        continue;
+                    };
+                    let Ok(operation) = BluetoothLEDevice::FromIdAsync(&id) else {
+                        continue;
+                    };
+                    let Ok(device) = race!(operation, GATT_OP_TIMEOUT) else {
+                        continue;
+                    };
+                    let matched = service_uuids.is_empty()
+                        || cached_services(&device)
+                            .await
                             .iter()
-                            .any(|service| service_uuids.contains(&service.uuid))
-                    });
-                    if service_uuids.is_empty() || advertised_match || discovered_match {
+                            .any(|uuid| service_uuids.contains(uuid));
+                    if matched && let Ok(address) = device.BluetoothAddress() {
                         devices.push(DeviceInfo {
-                            id: address_device_id(*address),
-                            name: known.name.clone(),
+                            id: address_device_id(address),
+                            name: device
+                                .Name()
+                                .ok()
+                                .map(|name| name.to_string())
+                                .filter(|name| !name.is_empty()),
                         });
                     }
+                    let _ = device.Close();
                 }
                 Ok(devices)
             })
@@ -557,32 +734,37 @@ mod native {
                 let Some(address) = device_address(&id) else {
                     return Err(BluetoothError::new(ErrorKind::InvalidIdentifiers));
                 };
-                if lock(&shared).devices.contains_key(&address) {
-                    return Err(BluetoothError::new(ErrorKind::AlreadyConnected));
-                }
+                let cancelled = || BluetoothError::new(ErrorKind::Cancelled);
+                let epoch = {
+                    let shared = lock(&shared);
+                    if shared.devices.contains_key(&address) {
+                        return Err(BluetoothError::new(ErrorKind::AlreadyConnected));
+                    }
+                    shared.cancels.get(&address).copied().unwrap_or(0)
+                };
                 let device = race!(
                     BluetoothLEDevice::FromBluetoothAddressAsync(address).map_err(winrt_err)?,
                     CONNECT_TIMEOUT
                 )?;
+                let mut pending = PendingLink {
+                    device: Some(device.clone()),
+                    session: None,
+                };
                 let device_id = device.BluetoothDeviceId().map_err(winrt_err)?;
-                let session = match race!(
+                let session = race!(
                     GattSession::FromDeviceIdAsync(&device_id).map_err(winrt_err)?,
                     CONNECT_TIMEOUT
-                ) {
-                    Ok(session) => session,
-                    Err(error) => {
-                        let _ = device.Close();
-                        return Err(error);
-                    }
-                };
+                )?;
+                pending.session = Some(session.clone());
+                session.SetMaintainConnection(true).map_err(winrt_err)?;
                 let probe = race!(
-                    device.GetGattServicesAsync().map_err(winrt_err)?,
+                    device
+                        .GetGattServicesWithCacheModeAsync(BluetoothCacheMode::Uncached)
+                        .map_err(winrt_err)?,
                     CONNECT_TIMEOUT
                 )?;
                 let status = probe.Status().map_err(winrt_err)?;
                 if status != GattCommunicationStatus::Success {
-                    let _ = session.Close();
-                    let _ = device.Close();
                     return Err(BluetoothError::new(ErrorKind::ConnectFailed)
                         .with_status(i64::from(status.0)));
                 }
@@ -599,24 +781,24 @@ mod native {
                                 .is_ok_and(|status| status == BluetoothConnectionStatus::Connected)
                         });
                         if !connected {
-                            let mut shared = lock(&shared);
-                            if shared.devices.remove(&address).is_some() {
-                                let _ = shared.connection_tx.send(ConnectionEvent::Disconnected(
-                                    address_device_id(address),
-                                ));
-                            }
+                            let removed = {
+                                let mut shared = lock(&shared);
+                                let removed = shared.devices.remove(&address);
+                                if removed.is_some() {
+                                    let _ = shared.connection_tx.send(
+                                        ConnectionEvent::Disconnected(address_device_id(address)),
+                                    );
+                                }
+                                removed
+                            };
+                            drop(removed);
                         }
                         Ok(())
                     },
                 );
-                let connection_token = match device.ConnectionStatusChanged(&status_handler) {
-                    Ok(token) => token,
-                    Err(error) => {
-                        let _ = session.Close();
-                        let _ = device.Close();
-                        return Err(winrt_err(error));
-                    }
-                };
+                let connection_token = device
+                    .ConnectionStatusChanged(&status_handler)
+                    .map_err(winrt_err)?;
 
                 let weak = Arc::downgrade(&shared);
                 let pdu_handler =
@@ -635,35 +817,54 @@ mod native {
                     Ok(token) => token,
                     Err(error) => {
                         let _ = device.RemoveConnectionStatusChanged(connection_token);
-                        let _ = session.Close();
-                        let _ = device.Close();
                         return Err(winrt_err(error));
                     }
                 };
 
-                if let Ok(name) = device.Name() {
-                    let name = name.to_string();
-                    if !name.is_empty() {
-                        lock(&shared).known.entry(address).or_default().name = Some(name);
+                let name = device
+                    .Name()
+                    .ok()
+                    .map(|name| name.to_string())
+                    .filter(|name| !name.is_empty());
+                pending.device = None;
+                pending.session = None;
+                let link = ConnectedDevice {
+                    device,
+                    session,
+                    connection_token,
+                    pdu_token,
+                    services: HashMap::new(),
+                    characteristics: HashMap::new(),
+                    descriptors: HashMap::new(),
+                    notify: HashMap::new(),
+                    notify_gate: Arc::new(tokio::sync::Mutex::new(())),
+                    discovered: Vec::new(),
+                    mtu: DEFAULT_MTU,
+                };
+                let rejected = {
+                    let mut shared = lock(&shared);
+                    if shared.cancels.get(&address).copied().unwrap_or(0) != epoch {
+                        Some((link, Err(cancelled())))
+                    } else if shared.devices.contains_key(&address) {
+                        Some((link, Ok(())))
+                    } else {
+                        if let Some(name) = name {
+                            shared.known.entry(address).or_default().name = Some(name);
+                        }
+                        shared.devices.insert(address, link);
+                        let _ = shared
+                            .connection_tx
+                            .send(ConnectionEvent::Connected(address_device_id(address)));
+                        None
                     }
+                };
+                match rejected {
+                    Some((link, outcome)) => {
+                        drop(link);
+                        outcome
+                    }
+                    None => Ok(()),
                 }
-                lock(&shared).devices.insert(
-                    address,
-                    ConnectedDevice {
-                        device,
-                        session,
-                        connection_token,
-                        pdu_token,
-                        services: HashMap::new(),
-                        characteristics: HashMap::new(),
-                        descriptors: HashMap::new(),
-                        notify: HashMap::new(),
-                        notify_gate: Arc::new(tokio::sync::Mutex::new(())),
-                        discovered: Vec::new(),
-                        mtu: DEFAULT_MTU,
-                    },
-                );
-                Ok(())
             })
         }
 
@@ -674,11 +875,18 @@ mod native {
                 let Some(address) = device_address(&id) else {
                     return Err(BluetoothError::new(ErrorKind::InvalidIdentifiers));
                 };
-                if lock(&shared).devices.remove(&address).is_some() {
-                    let _ = lock(&shared)
-                        .connection_tx
-                        .send(ConnectionEvent::Disconnected(address_device_id(address)));
-                }
+                let removed = {
+                    let mut shared = lock(&shared);
+                    *shared.cancels.entry(address).or_default() += 1;
+                    let removed = shared.devices.remove(&address);
+                    if removed.is_some() {
+                        let _ = shared
+                            .connection_tx
+                            .send(ConnectionEvent::Disconnected(address_device_id(address)));
+                    }
+                    removed
+                };
+                drop(removed);
                 Ok(())
             })
         }
@@ -834,7 +1042,11 @@ mod native {
                                     continue;
                                 };
                                 descriptors_map.insert(
-                                    (characteristic_uuid.clone(), descriptor_uuid.clone()),
+                                    (
+                                        service_uuid.clone(),
+                                        characteristic_uuid.clone(),
+                                        descriptor_uuid.clone(),
+                                    ),
                                     gatt_descriptor,
                                 );
                                 descriptors.push(Descriptor {
@@ -846,8 +1058,8 @@ mod native {
                             }
                         }
                         characteristics_map.insert(
-                            characteristic_uuid.clone(),
-                            (service_uuid.clone(), gatt_characteristic.clone()),
+                            (service_uuid.clone(), characteristic_uuid.clone()),
+                            gatt_characteristic.clone(),
                         );
                         characteristics.push(Characteristic {
                             uuid: characteristic_uuid,
@@ -857,12 +1069,18 @@ mod native {
                             value: None,
                         });
                     }
+                    let included_services = match gatt_service.GetIncludedServicesAsync() {
+                        Ok(operation) => race!(operation, GATT_OP_TIMEOUT)
+                            .map(|result| service_uuids_of(&result))
+                            .unwrap_or_default(),
+                        Err(_) => Vec::new(),
+                    };
                     gatt_services.insert(service_uuid.clone(), gatt_service);
                     services.push(Service {
                         uuid: service_uuid,
                         primary: true,
                         characteristics,
-                        included_services: Vec::new(),
+                        included_services,
                     });
                 }
 
@@ -889,7 +1107,7 @@ mod native {
                 let Some(address) = device_address(&id) else {
                     return Err(BluetoothError::new(ErrorKind::InvalidIdentifiers));
                 };
-                let (gatt, _) = self.gatt_characteristic(address, &characteristic.uuid)?;
+                let gatt = self.gatt_characteristic(address, &characteristic)?;
                 let result = race!(
                     gatt.ReadValueWithCacheModeAsync(BluetoothCacheMode::Uncached)
                         .map_err(winrt_err)?,
@@ -918,7 +1136,7 @@ mod native {
                 let Some(address) = device_address(&id) else {
                     return Err(BluetoothError::new(ErrorKind::InvalidIdentifiers));
                 };
-                let (gatt, _) = self.gatt_characteristic(address, &characteristic.uuid)?;
+                let gatt = self.gatt_characteristic(address, &characteristic)?;
                 let option = match write_type {
                     WriteType::WithResponse => GattWriteOption::WriteWithResponse,
                     WriteType::WithoutResponse => GattWriteOption::WriteWithoutResponse,
@@ -949,8 +1167,8 @@ mod native {
                 let Some(address) = device_address(&id) else {
                     return Err(BluetoothError::new(ErrorKind::InvalidIdentifiers));
                 };
-                let (gatt, service_uuid) =
-                    self.gatt_characteristic(address, &characteristic.uuid)?;
+                let gatt = self.gatt_characteristic(address, &characteristic)?;
+                let key = attribute_key(&characteristic);
                 let notify_failed =
                     || BluetoothError::new(ErrorKind::CharacteristicNotifyChangeFailed);
                 let properties = gatt.CharacteristicProperties().map_err(winrt_err)?;
@@ -967,7 +1185,7 @@ mod native {
                     let Some(entry) = shared.devices.get(&address) else {
                         return Err(BluetoothError::new(ErrorKind::DeviceNotConnected));
                     };
-                    if let Some(sub) = entry.notify.get(&characteristic.uuid) {
+                    if let Some(sub) = entry.notify.get(&key) {
                         let tx = sub.tx.clone();
                         return Ok(tx.subscribe());
                     }
@@ -976,12 +1194,12 @@ mod native {
 
                 let snapshot = Characteristic {
                     uuid: characteristic.uuid.clone(),
-                    service_uuid,
+                    service_uuid: characteristic.service_uuid.clone(),
                     properties: CharacteristicProperties::from_bits(properties.0 as u16),
                     descriptors: Vec::new(),
                     value: None,
                 };
-                let (tx, _) = broadcast::channel(CHANNEL_CAPACITY);
+                let (tx, receiver) = broadcast::channel(CHANNEL_CAPACITY);
                 let handler_tx = tx.clone();
                 let token = {
                     let handler =
@@ -1033,21 +1251,21 @@ mod native {
                     let _ = gatt.RemoveValueChanged(token);
                     return Err(BluetoothError::new(ErrorKind::DeviceNotConnected));
                 };
-                if let Some(winner) = entry.notify.get(&characteristic.uuid) {
+                if let Some(winner) = entry.notify.get(&key) {
                     let winner_tx = winner.tx.clone();
                     drop(shared);
                     let _ = gatt.RemoveValueChanged(token);
                     return Ok(winner_tx.subscribe());
                 }
                 entry.notify.insert(
-                    characteristic.uuid.clone(),
+                    key,
                     NotifySub {
                         characteristic: gatt,
                         token,
-                        tx: tx.clone(),
+                        tx,
                     },
                 );
-                Ok(tx.subscribe())
+                Ok(receiver)
             })
         }
 
@@ -1076,7 +1294,7 @@ mod native {
                     let Some(entry) = shared.devices.get_mut(&address) else {
                         return Err(BluetoothError::new(ErrorKind::DeviceNotConnected));
                     };
-                    entry.notify.remove(&characteristic.uuid)
+                    entry.notify.remove(&attribute_key(&characteristic))
                 };
                 let Some(sub) = sub else {
                     return Ok(());
@@ -1177,8 +1395,6 @@ mod native {
     struct ServerShared {
         services: HashMap<Uuid, ServedService>,
         advertising: bool,
-        publisher_status: i32,
-        publisher: Option<ActivePublisher>,
         status_tx: watch::Sender<u64>,
         requests_tx: broadcast::Sender<GattRequest>,
     }
@@ -1187,11 +1403,13 @@ mod native {
         provider: GattServiceProvider,
         status_token: i64,
         status: i32,
+        advertised: bool,
         characteristics: HashMap<Uuid, LocalCharacteristic>,
     }
 
     impl Drop for ServedService {
         fn drop(&mut self) {
+            let _ = self.provider.StopAdvertising();
             let _ = self
                 .provider
                 .RemoveAdvertisementStatusChanged(self.status_token);
@@ -1209,18 +1427,6 @@ mod native {
         fn drop(&mut self) {
             let _ = self.characteristic.RemoveReadRequested(self.read_token);
             let _ = self.characteristic.RemoveWriteRequested(self.write_token);
-        }
-    }
-
-    struct ActivePublisher {
-        publisher: BluetoothLEAdvertisementPublisher,
-        token: i64,
-    }
-
-    impl Drop for ActivePublisher {
-        fn drop(&mut self) {
-            let _ = self.publisher.Stop();
-            let _ = self.publisher.RemoveStatusChanged(self.token);
         }
     }
 
@@ -1315,29 +1521,33 @@ mod native {
                         .ok()
                         .and_then(|buffer| buffer_bytes(&buffer).ok())
                         .unwrap_or_default();
-                    {
+                    let fits = {
                         let mut shared = lock(&shared);
-                        if let Some(local) =
-                            shared
-                                .services
-                                .get_mut(&write_service_uuid)
-                                .and_then(|service| {
-                                    service.characteristics.get_mut(&write_characteristic_uuid)
-                                })
-                        {
-                            local.value = data.clone();
+                        let fits = shared
+                            .services
+                            .get_mut(&write_service_uuid)
+                            .and_then(|service| {
+                                service.characteristics.get_mut(&write_characteristic_uuid)
+                            })
+                            .is_none_or(|local| write_at(&mut local.value, offset, &data));
+                        if fits {
+                            let _ = shared.requests_tx.send(GattRequest {
+                                service_uuid: write_service_uuid.clone(),
+                                characteristic_uuid: write_characteristic_uuid.clone(),
+                                kind: GattRequestKind::Write {
+                                    offset,
+                                    data,
+                                    with_response,
+                                },
+                            });
                         }
-                        let _ = shared.requests_tx.send(GattRequest {
-                            service_uuid: write_service_uuid.clone(),
-                            characteristic_uuid: write_characteristic_uuid.clone(),
-                            kind: GattRequestKind::Write {
-                                offset,
-                                data,
-                                with_response,
-                            },
-                        });
+                        fits
+                    };
+                    if !fits {
+                        let _ = request.RespondWithProtocolError(0x07);
+                    } else if with_response {
+                        let _ = request.Respond();
                     }
-                    let _ = request.Respond();
                     if let Some(deferral) = &deferral {
                         let _ = deferral.Complete();
                     }
@@ -1356,14 +1566,34 @@ mod native {
         })
     }
 
+    fn presentation_format(
+        format: PresentationFormat,
+    ) -> windows::core::Result<GattPresentationFormat> {
+        GattPresentationFormat::FromParts(
+            format.format,
+            i32::from(format.exponent),
+            format.unit,
+            format.namespace,
+            format.description,
+        )
+    }
+
     fn stop_all(shared: &Arc<Mutex<ServerShared>>) {
-        let mut shared = lock(shared);
-        shared.advertising = false;
-        shared.publisher_status = -1;
-        for served in shared.services.values() {
-            let _ = served.provider.StopAdvertising();
+        let providers = {
+            let mut shared = lock(shared);
+            shared.advertising = false;
+            shared
+                .services
+                .values_mut()
+                .map(|served| {
+                    served.advertised = false;
+                    served.provider.clone()
+                })
+                .collect::<Vec<_>>()
+        };
+        for provider in providers {
+            let _ = provider.StopAdvertising();
         }
-        shared.publisher.take();
     }
 
     impl WindowsServer {
@@ -1373,8 +1603,6 @@ mod native {
                 shared: Arc::new(Mutex::new(ServerShared {
                     services: HashMap::new(),
                     advertising: false,
-                    publisher_status: -1,
-                    publisher: None,
                     status_tx: watch::channel(0u64).0,
                     requests_tx: broadcast::channel(CHANNEL_CAPACITY).0,
                 })),
@@ -1389,6 +1617,9 @@ mod native {
                 let server_failed = || BluetoothError::new(ErrorKind::ServerFailed);
                 if lock(&shared).services.contains_key(&service.uuid) {
                     return Err(server_failed());
+                }
+                if !service.primary || !service.included_services.is_empty() {
+                    return Err(BluetoothError::new(ErrorKind::Unsupported));
                 }
                 let Some(service_guid) = guid_of(&service.uuid) else {
                     return Err(BluetoothError::new(ErrorKind::InvalidIdentifiers));
@@ -1415,11 +1646,30 @@ mod native {
                             spec.properties.bits() as u32,
                         ))
                         .map_err(winrt_err)?;
-                    let initial = spec.value.clone().unwrap_or_default();
-                    if !initial.is_empty() {
-                        parameters
-                            .SetStaticValue(&bytes_buffer(&initial).map_err(winrt_err)?)
-                            .map_err(winrt_err)?;
+                    let mut others = Vec::new();
+                    for descriptor in &spec.descriptors {
+                        let value = descriptor.value.clone().unwrap_or_default();
+                        match served_descriptor(descriptor.uuid.as_str(), &value)
+                            .map_err(BluetoothError::new)?
+                        {
+                            ServedDescriptor::Automatic => {}
+                            ServedDescriptor::UserDescription(text) => parameters
+                                .SetUserDescription(&HSTRING::from(text.as_str()))
+                                .map_err(winrt_err)?,
+                            ServedDescriptor::PresentationFormat(format) => {
+                                let format = presentation_format(format).map_err(winrt_err)?;
+                                parameters
+                                    .PresentationFormats()
+                                    .and_then(|formats| formats.Append(&format))
+                                    .map_err(winrt_err)?;
+                            }
+                            ServedDescriptor::Static => {
+                                let Some(guid) = guid_of(&descriptor.uuid) else {
+                                    return Err(BluetoothError::new(ErrorKind::InvalidIdentifiers));
+                                };
+                                others.push((guid, value));
+                            }
+                        }
                     }
                     let char_result = race!(
                         local_service
@@ -1432,12 +1682,28 @@ mod native {
                         return Err(server_failed().with_status(i64::from(error.0)));
                     }
                     let characteristic = char_result.Characteristic().map_err(winrt_err)?;
+                    for (guid, value) in others {
+                        let operation = {
+                            let parameters =
+                                GattLocalDescriptorParameters::new().map_err(winrt_err)?;
+                            let buffer = bytes_buffer(&value).map_err(winrt_err)?;
+                            parameters.SetStaticValue(&buffer).map_err(winrt_err)?;
+                            characteristic
+                                .CreateDescriptorAsync(guid, &parameters)
+                                .map_err(winrt_err)?
+                        };
+                        let created = race!(operation, GATT_OP_TIMEOUT)?;
+                        let error = created.Error().map_err(winrt_err)?;
+                        if error.0 != 0 {
+                            return Err(server_failed().with_status(i64::from(error.0)));
+                        }
+                    }
                     let local = build_local_characteristic(
                         &shared,
                         service.uuid.clone(),
                         spec.uuid.clone(),
                         characteristic,
-                        initial,
+                        spec.value.clone().unwrap_or_default(),
                     )?;
                     characteristics.insert(spec.uuid.clone(), local);
                 }
@@ -1476,6 +1742,7 @@ mod native {
                             .AdvertisementStatus()
                             .map(|status| status.0)
                             .unwrap_or(0),
+                        advertised: false,
                         provider,
                         status_token,
                         characteristics,
@@ -1488,7 +1755,8 @@ mod native {
         fn remove_service(&self, uuid: Uuid) -> BackendFuture<'_, Result<(), BluetoothError>> {
             let shared = Arc::clone(&self.shared);
             Box::pin(async move {
-                lock(&shared).services.remove(&uuid);
+                let removed = lock(&shared).services.remove(&uuid);
+                drop(removed);
                 Ok(())
             })
         }
@@ -1500,18 +1768,36 @@ mod native {
             let shared = Arc::clone(&self.shared);
             Box::pin(async move {
                 let advertise_failed = || BluetoothError::new(ErrorKind::AdvertiseFailed);
-                {
+                let providers = {
                     let mut shared = lock(&shared);
                     if shared.advertising {
                         return Err(BluetoothError::new(ErrorKind::InProgress));
                     }
+                    if options
+                        .service_uuids
+                        .iter()
+                        .any(|uuid| !shared.services.contains_key(uuid))
+                    {
+                        return Err(advertise_failed());
+                    }
+                    let providers = shared
+                        .services
+                        .iter_mut()
+                        .filter(|(uuid, _)| {
+                            options.service_uuids.is_empty() || options.service_uuids.contains(uuid)
+                        })
+                        .map(|(_, served)| {
+                            served.advertised = true;
+                            served.status = GattServiceProviderAdvertisementStatus::Created.0;
+                            served.provider.clone()
+                        })
+                        .collect::<Vec<_>>();
+                    if providers.is_empty() {
+                        return Err(advertise_failed());
+                    }
                     shared.advertising = true;
-                }
-                let providers = lock(&shared)
-                    .services
-                    .values()
-                    .map(|served| served.provider.clone())
-                    .collect::<Vec<_>>();
+                    providers
+                };
                 let parameters = match GattServiceProviderAdvertisingParameters::new() {
                     Ok(parameters) => parameters,
                     Err(error) => {
@@ -1522,90 +1808,32 @@ mod native {
                 let _ = parameters.SetIsConnectable(true);
                 let _ = parameters.SetIsDiscoverable(true);
                 for provider in &providers {
-                    if let Err(_error) = provider.StartAdvertisingWithParameters(&parameters) {
+                    if provider
+                        .StartAdvertisingWithParameters(&parameters)
+                        .is_err()
+                    {
                         stop_all(&shared);
                         return Err(advertise_failed());
                     }
-                }
-
-                if options.local_name.is_some() || !options.service_uuids.is_empty() {
-                    let publisher = match BluetoothLEAdvertisementPublisher::new() {
-                        Ok(publisher) => publisher,
-                        Err(_) => {
-                            stop_all(&shared);
-                            return Err(advertise_failed());
-                        }
-                    };
-                    if let Err(_error) = fill_advertisement(
-                        &publisher,
-                        options.local_name.as_deref(),
-                        &options.service_uuids,
-                    ) {
-                        stop_all(&shared);
-                        return Err(advertise_failed());
-                    }
-                    let weak = Arc::downgrade(&shared);
-                    let handler = TypedEventHandler::<
-                        BluetoothLEAdvertisementPublisher,
-                        BluetoothLEAdvertisementPublisherStatusChangedEventArgs,
-                    >::new(move |_sender, args| {
-                        let Some(shared) = weak.upgrade() else {
-                            return Ok(());
-                        };
-                        let status = args
-                            .ok()
-                            .and_then(|args| args.Status())
-                            .map(|status| status.0)
-                            .unwrap_or(-1);
-                        {
-                            let mut shared = lock(&shared);
-                            shared.publisher_status = status;
-                            shared.status_tx.send_modify(|version| *version += 1);
-                        }
-                        Ok(())
-                    });
-                    let token = match publisher.StatusChanged(&handler) {
-                        Ok(token) => token,
-                        Err(_) => {
-                            stop_all(&shared);
-                            return Err(advertise_failed());
-                        }
-                    };
-                    if publisher.Start().is_err() {
-                        let _ = publisher.RemoveStatusChanged(token);
-                        stop_all(&shared);
-                        return Err(advertise_failed());
-                    }
-                    lock(&shared).publisher = Some(ActivePublisher { publisher, token });
                 }
 
                 let provider_started = GattServiceProviderAdvertisementStatus::Started.0;
                 let provider_partial =
                     GattServiceProviderAdvertisementStatus::StartedWithoutAllAdvertisementData.0;
                 let provider_aborted = GattServiceProviderAdvertisementStatus::Aborted.0;
-                let publisher_started = BluetoothLEAdvertisementPublisherStatus::Started.0;
-                let publisher_aborted = BluetoothLEAdvertisementPublisherStatus::Aborted.0;
                 let started = tokio::time::timeout(START_TIMEOUT, async {
                     let mut version = lock(&shared).status_tx.subscribe();
                     loop {
                         {
                             let shared = lock(&shared);
                             let mut all_started = true;
-                            for served in shared.services.values() {
+                            for served in shared.services.values().filter(|s| s.advertised) {
                                 if served.status == provider_aborted {
                                     return false;
                                 }
                                 if served.status != provider_started
                                     && served.status != provider_partial
                                 {
-                                    all_started = false;
-                                }
-                            }
-                            if shared.publisher.is_some() {
-                                if shared.publisher_status == publisher_aborted {
-                                    return false;
-                                }
-                                if shared.publisher_status != publisher_started {
                                     all_started = false;
                                 }
                             }
@@ -1636,7 +1864,21 @@ mod native {
 
         fn is_advertising(&self) -> BackendFuture<'_, Result<bool, BluetoothError>> {
             let shared = Arc::clone(&self.shared);
-            Box::pin(async move { Ok(lock(&shared).advertising) })
+            Box::pin(async move {
+                let lost = {
+                    let shared = lock(&shared);
+                    let stopped = GattServiceProviderAdvertisementStatus::Stopped.0;
+                    let aborted = GattServiceProviderAdvertisementStatus::Aborted.0;
+                    let mut advertised = shared.services.values().filter(|s| s.advertised);
+                    shared.advertising
+                        && (advertised.clone().next().is_none()
+                            || advertised.any(|s| s.status == stopped || s.status == aborted))
+                };
+                if lost {
+                    stop_all(&shared);
+                }
+                Ok(lock(&shared).advertising)
+            })
         }
 
         fn set_characteristic_value(
@@ -1714,29 +1956,50 @@ mod native {
             lock(&self.shared).services.clear();
         }
     }
-
-    fn fill_advertisement(
-        publisher: &BluetoothLEAdvertisementPublisher,
-        local_name: Option<&str>,
-        service_uuids: &[Uuid],
-    ) -> windows::core::Result<()> {
-        let advertisement: BluetoothLEAdvertisement = publisher.Advertisement()?;
-        if let Some(name) = local_name {
-            advertisement.SetLocalName(&HSTRING::from(name))?;
-        }
-        let uuids = advertisement.ServiceUuids()?;
-        for uuid in service_uuids {
-            if let Some(value) = uuid_to_u128(uuid) {
-                uuids.Append(GUID::from_u128(value))?;
-            }
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stopped_scan_says_why() {
+        assert_eq!(scan_stop_kind(1), ErrorKind::PoweredOff);
+        assert_eq!(scan_stop_kind(5), ErrorKind::Unauthorized);
+        assert_eq!(scan_stop_kind(6), ErrorKind::Unsupported);
+        assert_eq!(scan_stop_kind(4), ErrorKind::ScanStartFailed);
+    }
+
+    #[test]
+    fn served_descriptors_use_the_form_windows_accepts() {
+        let uuid = |short| Uuid::parse(short).unwrap().as_str().to_owned();
+        assert_eq!(
+            served_descriptor(&uuid("2902"), b""),
+            Ok(ServedDescriptor::Automatic)
+        );
+        assert_eq!(
+            served_descriptor(&uuid("2901"), b"Rate"),
+            Ok(ServedDescriptor::UserDescription("Rate".to_owned()))
+        );
+        assert_eq!(
+            served_descriptor(&uuid("2904"), &[4, 0xFE, 0x27, 0x27, 1, 2, 0]),
+            Ok(ServedDescriptor::PresentationFormat(PresentationFormat {
+                format: 4,
+                exponent: -2,
+                unit: 0x2727,
+                namespace: 1,
+                description: 2,
+            }))
+        );
+        assert_eq!(
+            served_descriptor(&uuid("2904"), b"short"),
+            Err(ErrorKind::ServerFailed)
+        );
+        assert_eq!(
+            served_descriptor(&uuid("2908"), &[1]),
+            Ok(ServedDescriptor::Static)
+        );
+    }
 
     #[test]
     fn radio_states_map_to_adapter_states() {
