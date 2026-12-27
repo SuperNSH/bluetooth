@@ -10,7 +10,9 @@ use std::{
 };
 
 use nsh_core::prelude::*;
-use nsh_permissions::{Permission, Permissions, PermissionsError, Status, status_wire_name};
+#[cfg(not(target_os = "android"))]
+use nsh_permissions::Permission;
+use nsh_permissions::{Permissions, PermissionsError, Status, status_wire_name};
 use tokio::{
     sync::{Notify, broadcast, oneshot},
     task::JoinHandle,
@@ -206,6 +208,7 @@ struct ScanPump {
 }
 
 struct Inner {
+    #[cfg_attr(target_os = "android", allow(dead_code))]
     permissions: Permissions,
     central_factory: CentralFactory,
     server_factory: ServerFactory,
@@ -1075,6 +1078,7 @@ fn to_request_options(
     })
 }
 
+#[cfg_attr(target_os = "android", allow(dead_code))]
 fn permission_error(error: PermissionsError) -> JsError {
     let kind = match error.kind() {
         nsh_permissions::ErrorKind::UnsupportedPlatform => ErrorKind::Unsupported,
@@ -1343,7 +1347,7 @@ impl NativeBluetoothEvent {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use nsh_permissions::FakeBackend;
+    use nsh_permissions::{FakeBackend, Permission};
 
     use super::*;
     use crate::{
@@ -1374,6 +1378,7 @@ mod tests {
                 uuid: Uuid::parse("2902").unwrap(),
                 characteristic_uuid: Uuid::parse("2A37").unwrap(),
                 service_uuid: Uuid::parse("180D").unwrap(),
+                value: None,
             }],
             value: Some(vec![6]),
         }

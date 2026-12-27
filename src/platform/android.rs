@@ -275,6 +275,7 @@ pub(super) mod wire {
                         uuid: reader.uuid()?,
                         characteristic_uuid: characteristic_uuid.clone(),
                         service_uuid: service_uuid.clone(),
+                        value: None,
                     });
                 }
                 let value = if reader.u8()? != 0 {
@@ -1525,6 +1526,7 @@ mod tests {
                     uuid: Uuid::parse("2902").unwrap(),
                     characteristic_uuid: Uuid::parse("2A37").unwrap(),
                     service_uuid: Uuid::parse("180D").unwrap(),
+                    value: None,
                 }],
                 value: Some(vec![6, 66]),
             }],

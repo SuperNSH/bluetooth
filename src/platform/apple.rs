@@ -1158,6 +1158,7 @@ mod native {
                                             uuid: descriptor_uuid.clone(),
                                             characteristic_uuid: uuid.clone(),
                                             service_uuid: service_uuid.clone(),
+                                            value: None,
                                         },
                                     ),
                                 );
@@ -1165,6 +1166,7 @@ mod native {
                                     uuid: descriptor_uuid,
                                     characteristic_uuid: uuid.clone(),
                                     service_uuid: service_uuid.clone(),
+                                    value: None,
                                 });
                             }
                         }

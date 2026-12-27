@@ -744,6 +744,7 @@ mod native {
                     uuid: descriptor_uuid,
                     characteristic_uuid: characteristic_uuid.clone(),
                     service_uuid: service_uuid.clone(),
+                    value: None,
                 });
             }
             let current = characteristic.value();

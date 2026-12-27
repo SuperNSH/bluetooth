@@ -385,6 +385,7 @@ impl CentralBackend for FakeBackend {
         if let Some(error) = state.take_fail(FakeOp::Connect) {
             return Box::pin(ready(Err(error)));
         }
+        let held = state.held.contains(id);
         let device = match state.devices.get_mut(id) {
             Some(device) => device,
             None => return Box::pin(ready(Err(BluetoothError::new(ErrorKind::DeviceNotFound)))),
@@ -392,7 +393,7 @@ impl CentralBackend for FakeBackend {
         if device.connected {
             return Box::pin(ready(Err(BluetoothError::new(ErrorKind::AlreadyConnected))));
         }
-        if state.held.contains(id) {
+        if held {
             let (answer, waiting) = oneshot::channel();
             state.pending.push((id.clone(), answer));
             return Box::pin(async move {

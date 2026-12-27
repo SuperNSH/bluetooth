@@ -32,9 +32,10 @@ NSBluetoothAlwaysUsageDescription = "The app uses Bluetooth to find and connect 
 [package.metadata.nsh.android]
 libraries = ["android/nsh-bluetooth.jar"]
 permissions = [
-    "android.permission.BLUETOOTH",
-    "android.permission.BLUETOOTH_ADMIN",
-    "android.permission.BLUETOOTH_SCAN",
+    { name = "android.permission.BLUETOOTH", maxSdkVersion = 30 },
+    { name = "android.permission.BLUETOOTH_ADMIN", maxSdkVersion = 30 },
+    { name = "android.permission.ACCESS_FINE_LOCATION", maxSdkVersion = 30 },
+    { name = "android.permission.BLUETOOTH_SCAN", usesPermissionFlags = "neverForLocation" },
     "android.permission.BLUETOOTH_CONNECT",
     "android.permission.BLUETOOTH_ADVERTISE",
 ]
