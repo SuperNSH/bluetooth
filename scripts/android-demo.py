@@ -66,26 +66,29 @@ def main():
     adb("shell", "monkey", "-p", PACKAGE, "-c", "android.intent.category.LAUNCHER", "1")
 
     allow = "permission_allow_button" if api >= 31 else "permission_allow_foreground_only_button"
-    tap(find(
-        "the system permission dialog",
-        lambda node: node.get("resource-id", "").split(":id/")[-1] == allow,
-        180,
-    ))
-
-    deadline = time.monotonic() + 120
+    allowed = False
     shown = None
+    deadline = time.monotonic() + 240
     while time.monotonic() < deadline:
-        shown = status()
-        if shown is not None and shown not in WAITING:
-            break
+        button = next(
+            (node for node in nodes() if node.get("resource-id", "").split(":id/")[-1] == allow),
+            None,
+        )
+        if button is not None:
+            tap(button)
+            allowed = True
+        else:
+            shown = status()
+            if shown is not None and shown not in WAITING:
+                break
         time.sleep(1)
-    print(f"API {api} status after allowing: {shown}")
+    print(f"API {api}: allowed the prompt: {allowed}, status: {shown}")
     if shown is None or shown in WAITING:
-        fail("the scan never finished")
+        fail("the demo never finished")
     if not adb("shell", "pidof", PACKAGE, check=False).strip():
         fail("the demo is not running any more")
-    if api >= 31 and shown not in ("No devices found", "Connecting", "Connected"):
-        fail(f"the scan did not run: {shown}")
+    if api >= 31 and not (allowed and shown in ("No devices found", "Connecting", "Connected")):
+        fail(f"the permission prompt and the scan did not both run: {shown}")
 
 
 if __name__ == "__main__":
