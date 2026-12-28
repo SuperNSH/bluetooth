@@ -76,16 +76,26 @@ test("a_connect_timeout_reaches_the_backend", async () => {
   const id = deviceId("watch");
   memory.setServices(id, []);
   memory.holdConnect(id);
-  let cancelled = 0;
+  await expectReject(new Central(memory).device(id).connect({ timeout: 20 }), "ERR_BLUETOOTH_TIMEOUT");
+  expect(memory.cancelledConnects()).toEqual([id]);
+});
+
+test("a_connect_timeout_disconnects_a_backend_that_cannot_cancel", async () => {
+  const memory = createMemoryBackend();
+  const id = deviceId("watch");
+  memory.setServices(id, []);
+  memory.holdConnect(id);
+  let disconnected = 0;
   const backend: CentralBackend = {
     ...memory,
+    cancelConnect: undefined,
     disconnect: async (target) => {
-      cancelled += 1;
+      disconnected += 1;
       await memory.disconnect(target);
     },
   };
   await expectReject(new Central(backend).device(id).connect({ timeout: 20 }), "ERR_BLUETOOTH_TIMEOUT");
-  expect(cancelled).toBe(1);
+  expect(disconnected).toBe(1);
 });
 
 test("is_advertising_asks_the_backend", async () => {
