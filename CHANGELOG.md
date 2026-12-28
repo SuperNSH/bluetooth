@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.7.0] - 2026-12-28
+
+- **Breaking (Rust):** `Device::services()`, `Device::service()` and `Device::characteristic()` return owned values instead of references. `Server::is_advertising` is `async` and asks the platform. `Descriptor` has a new `value` field.
+- **Breaking:** Linux without a BlueZ service answers `ERR_BLUETOOTH_UNSUPPORTED` instead of `ERR_BLUETOOTH_BACKEND`. Web: `requestMtu` answers `ERR_BLUETOOTH_UNSUPPORTED` instead of 23, and calls time out after 30 s.
+- **Breaking:** `systemDevices` returns only connected devices, and writing the `0x2902` descriptor answers `ERR_BLUETOOTH_DESCRIPTOR_WRITE_NOT_ALLOWED` everywhere.
+- After a lost connection, GATT calls answer `ERR_BLUETOOTH_DISCONNECTED`. Services are found again after a reconnect, and `cancelConnect` cancels the attempt in the system.
+- A scan that fails reports why, through `ScanStream::error` in Rust, and `ScanStream.error()` and a thrown error in TSX.
+- New: `Central::request_device` (`requestDevice`) with filters, `characteristicIn` and `descriptorIn`.
+- TSX: `platformCentral()` and `platformServer()` use the native backend.
+- Android: the permission prompt works, and scanning on Android 12 and later needs no location permission. Long writes, served descriptors and included services work. The adapter name is restored after advertising.
+- Apple: notifications and writes wait for the system to be ready. Served services refuse unsupported properties and descriptors with `ERR_BLUETOOTH_UNSUPPORTED`.
+- Windows: connect holds the link and sends the connected event, and the GATT server serves descriptors. Advertising sends no local name and needs at least one served service. Unknown service UUIDs, and secondary or included services, are refused.
+- Linux: descriptors are served, included services are refused, and the scan name no longer falls back to the BlueZ alias.
+- Web: the browser backend works, with the device chooser, GATT and notifications.
+- Not tested: radio traffic between two real devices.
+
 ## [0.6.0] - 2026-12-27
 
 - Require NSH 0.11.1.
