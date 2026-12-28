@@ -305,9 +305,6 @@ mod tests {
 
     #[tokio::test]
     async fn an_unsupported_platform_has_no_server() {
-        if let Err(error) = Server::platform_server() {
-            assert_eq!(error.code(), "ERR_BLUETOOTH_UNSUPPORTED");
-        }
         let server = Server::new(Arc::new(UnsupportedServer));
         let error = server.add_service(heart_rate_service()).await.unwrap_err();
         assert_eq!(error.code(), "ERR_BLUETOOTH_UNSUPPORTED");

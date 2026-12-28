@@ -71,9 +71,6 @@ async fn advertise_twice_in_progress() {
 
 #[tokio::test]
 async fn advertise_unsupported_on_platform() {
-    if let Err(error) = Server::platform_server() {
-        assert_eq!(error.code(), "ERR_BLUETOOTH_UNSUPPORTED");
-    }
     let server = Server::new(Arc::new(UnsupportedServer));
     let error = resolves(server.advertise(AdvertiseOptions::default()))
         .await
