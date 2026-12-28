@@ -3,6 +3,30 @@ use std::sync::Arc;
 use crate::backend::{AdapterState, CentralBackend, CharacteristicProperties, ServerBackend, Uuid};
 use crate::error::ErrorKind;
 
+#[cfg(any(test, target_vendor = "apple"))]
+#[derive(Debug, PartialEq, Eq)]
+enum CbDescriptorValue {
+    Text(String),
+    Bytes(Vec<u8>),
+}
+
+#[cfg(any(test, target_vendor = "apple"))]
+fn cb_descriptor_value(uuid: &str, value: &[u8]) -> Result<Option<CbDescriptorValue>, ErrorKind> {
+    if crate::gatt_value::is_automatic_descriptor(uuid) {
+        return Ok(None);
+    }
+    match uuid {
+        "00002901-0000-1000-8000-00805f9b34fb" => String::from_utf8(value.to_vec())
+            .map(|text| Some(CbDescriptorValue::Text(text)))
+            .map_err(|_| ErrorKind::ServerFailed),
+        "00002904-0000-1000-8000-00805f9b34fb" if value.len() == 7 => {
+            Ok(Some(CbDescriptorValue::Bytes(value.to_vec())))
+        }
+        "00002904-0000-1000-8000-00805f9b34fb" => Err(ErrorKind::ServerFailed),
+        _ => Err(ErrorKind::Unsupported),
+    }
+}
+
 #[cfg_attr(not(target_vendor = "apple"), cfg_attr(not(test), expect(dead_code)))]
 fn cb_manager_state_to_adapter_state(state: isize) -> AdapterState {
     match state {
@@ -187,6 +211,28 @@ mod tests {
     }
 
     #[test]
+    fn served_descriptors_keep_their_value_or_are_refused() {
+        let uuid = |short| Uuid::parse(short).unwrap().as_str().to_owned();
+        assert_eq!(cb_descriptor_value(&uuid("2902"), b""), Ok(None));
+        assert_eq!(
+            cb_descriptor_value(&uuid("2901"), b"Heart rate"),
+            Ok(Some(CbDescriptorValue::Text("Heart rate".to_owned())))
+        );
+        assert_eq!(
+            cb_descriptor_value(&uuid("2904"), &[4, 0, 0, 39, 1, 0, 0]),
+            Ok(Some(CbDescriptorValue::Bytes(vec![4, 0, 0, 39, 1, 0, 0])))
+        );
+        assert_eq!(
+            cb_descriptor_value(&uuid("2904"), b"short"),
+            Err(ErrorKind::ServerFailed)
+        );
+        assert_eq!(
+            cb_descriptor_value(&uuid("2908"), &[1]),
+            Err(ErrorKind::Unsupported)
+        );
+    }
+
+    #[test]
     fn every_device_id_spelling_lands_on_one_waiter_key() {
         let upper = "68753A44-37D1-4A50-A1C4-2AF1B1D5F1BB";
         let canonical = "68753a44-37d1-4a50-a1c4-2af1b1d5f1bb";
@@ -221,20 +267,21 @@ mod native {
         CBPeripheralManager, CBPeripheralState, CBService, CBUUID,
     };
     use tokio::sync::{broadcast, oneshot};
-    use tokio::time::timeout;
+    use tokio::time::{Instant, timeout};
 
     use crate::backend::{
         AdapterState, AdvertiseOptions, AdvertisementData, BackendFuture, CentralBackend,
-        Characteristic, ConnectionEvent, Descriptor, DeviceId, DeviceInfo, GattRequest,
-        GattRequestKind, ScanFilter, ScanResult, ServerBackend, Service, Uuid, ValueNotification,
-        WriteType,
+        Characteristic, CharacteristicProperties, ConnectionEvent, Descriptor, DeviceId,
+        DeviceInfo, GattRequest, GattRequestKind, ScanFilter, ScanResult, ServerBackend, Service,
+        Uuid, ValueNotification, WriteType,
     };
     use crate::error::{BluetoothError, ErrorKind};
+    use crate::gatt_value::write_at;
 
     use super::{
-        cb_characteristic_properties_from_cb, cb_device_key, cb_error_to_kind,
-        cb_manager_state_to_adapter_state, cb_properties_bits_from_ours,
-        cb_server_authorization_to_kind, cb_uuid_key,
+        CbDescriptorValue, cb_characteristic_properties_from_cb, cb_descriptor_value,
+        cb_device_key, cb_error_to_kind, cb_manager_state_to_adapter_state,
+        cb_properties_bits_from_ours, cb_server_authorization_to_kind, cb_uuid_key,
     };
 
     const GATT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -575,12 +622,14 @@ mod native {
         descriptor_write: Slots<()>,
         rssi: Slots<i8>,
         disconnect: Slots<()>,
+        ready: Slots<()>,
     }
 
     struct CentralShared {
         state: Mutex<AdapterState>,
         state_tx: broadcast::Sender<AdapterState>,
         scan: Mutex<Option<(broadcast::Sender<ScanResult>, ScanFilter)>>,
+        scan_error: Mutex<Option<BluetoothError>>,
         events_tx: broadcast::Sender<ConnectionEvent>,
         peripherals: Mutex<HashMap<String, CbPtr<CBPeripheral>>>,
         objects: Mutex<HashMap<String, DeviceObjects>>,
@@ -597,6 +646,7 @@ mod native {
                 state: Mutex::new(AdapterState::Unknown),
                 state_tx,
                 scan: Mutex::new(None),
+                scan_error: Mutex::new(None),
                 events_tx,
                 peripherals: Mutex::new(HashMap::new()),
                 objects: Mutex::new(HashMap::new()),
@@ -612,6 +662,7 @@ mod native {
                     descriptor_write: Slots::new(),
                     rssi: Slots::new(),
                     disconnect: Slots::new(),
+                    ready: Slots::new(),
                 },
             }
         }
@@ -629,6 +680,7 @@ mod native {
                 .fail_prefix(&prefix, dropped());
             self.waiters.rssi.fail_prefix(&prefix, dropped());
             self.waiters.disconnect.fail_prefix(&prefix, dropped());
+            self.waiters.ready.fail_prefix(&prefix, dropped());
             locked(&self.objects).remove(device);
             locked(&self.discovery).remove(device);
             locked(&self.notify_tx).retain(|key, _| !key.starts_with(&prefix));
@@ -651,6 +703,14 @@ mod native {
                 let state = cb_manager_state_to_adapter_state(raw);
                 let shared = self.ivars();
                 *locked(&shared.state) = state;
+                if !matches!(state, AdapterState::On | AdapterState::Unknown) {
+                    let mut scan = locked(&shared.scan);
+                    if scan.is_some() {
+                        *locked(&shared.scan_error) =
+                            Some(BluetoothError::new(unavailable_kind(state)));
+                        *scan = None;
+                    }
+                }
                 let _ = shared.state_tx.send(state);
             }
 
@@ -781,8 +841,15 @@ mod native {
                             forService: &**service
                         ]
                     };
+                    let _: () = unsafe {
+                        msg_send![
+                            peripheral,
+                            discoverIncludedServices: none,
+                            forService: &**service
+                        ]
+                    };
                 }
-                entry.pending += services.len();
+                entry.pending += services.len() * 2;
                 let done = entry.pending == 0;
                 drop(progress);
                 if done {
@@ -826,6 +893,42 @@ mod native {
                 if done {
                     finish_discovery(shared, peripheral, &device);
                 }
+            }
+
+            #[unsafe(method(peripheral:didDiscoverIncludedServicesForService:error:))]
+            fn did_discover_included_services(
+                &self,
+                peripheral: &AnyObject,
+                _service: &AnyObject,
+                _error: Option<&AnyObject>,
+            ) {
+                let shared = self.ivars();
+                let device = unsafe { peripheral_id(peripheral) };
+                let Some(device) = device else {
+                    return;
+                };
+                let mut progress = locked(&shared.discovery);
+                let Some(entry) = progress.get_mut(&device) else {
+                    return;
+                };
+                entry.pending = entry.pending.saturating_sub(1);
+                let done = entry.pending == 0;
+                drop(progress);
+                if done {
+                    finish_discovery(shared, peripheral, &device);
+                }
+            }
+
+            #[unsafe(method(peripheralIsReadyToSendWriteWithoutResponse:))]
+            fn is_ready_to_write(&self, peripheral: &AnyObject) {
+                let device = unsafe { peripheral_id(peripheral) };
+                let Some(device) = device else {
+                    return;
+                };
+                self.ivars()
+                    .waiters
+                    .ready
+                    .resolve(&format!("{device}|ready"), Ok(()));
             }
 
             #[unsafe(method(peripheral:didDiscoverDescriptorsForCharacteristic:error:))]
@@ -1023,6 +1126,36 @@ mod native {
         }
     }
 
+    fn characteristic_path(characteristic: &Characteristic) -> String {
+        format!("{}|{}", characteristic.service_uuid, characteristic.uuid)
+    }
+
+    fn descriptor_path(descriptor: &Descriptor) -> String {
+        format!(
+            "{}|{}|{}",
+            descriptor.service_uuid, descriptor.characteristic_uuid, descriptor.uuid
+        )
+    }
+
+    fn attribute_key(id: &DeviceId, characteristic: &Characteristic) -> String {
+        format!(
+            "{}|{}",
+            cb_device_key(id.as_str()),
+            characteristic_path(characteristic)
+        )
+    }
+
+    unsafe fn device_info(peripheral: &CBPeripheral) -> Option<DeviceInfo> {
+        unsafe {
+            let id = peripheral_id(peripheral)?;
+            let name: Option<Retained<AnyObject>> = msg_send![peripheral, name];
+            Some(DeviceInfo {
+                id: DeviceId::new(id),
+                name: name.map(|name| string_value(&*name)),
+            })
+        }
+    }
+
     fn connect_key(device: &str) -> String {
         format!("{}|connect", cb_device_key(device))
     }
@@ -1040,22 +1173,26 @@ mod native {
             };
             peripheral.as_ref().and_then(|p| peripheral_id(&**p))
         };
+        let service = unsafe {
+            let service: Option<Retained<AnyObject>> = msg_send![characteristic, service];
+            service.map(|service| cb_uuid_string(&*service))
+        };
+        let service = cb_uuid_key(&service?)?;
         let key = cb_uuid_key(&unsafe { cb_uuid_string(characteristic) })?;
-        Some((device?, key))
+        Some((device?, format!("{service}|{key}")))
     }
 
     fn descriptor_keys(descriptor: &AnyObject) -> Option<(String, String)> {
-        let device = unsafe {
+        let owner = unsafe {
             let characteristic: Option<Retained<AnyObject>> = msg_send![descriptor, characteristic];
             match &characteristic {
-                Some(characteristic) => {
-                    characteristic_keys(characteristic).map(|(device, _)| device)
-                }
+                Some(characteristic) => characteristic_keys(characteristic),
                 None => None,
             }
         };
+        let (device, characteristic) = owner?;
         let key = cb_uuid_key(&unsafe { cb_uuid_string(descriptor) })?;
-        Some((device?, key))
+        Some((device, format!("{characteristic}|{key}")))
     }
 
     unsafe fn scan_result(
@@ -1151,13 +1288,14 @@ mod native {
                             for descriptor in array_items::<_, CBDescriptor>(&**list) {
                                 let descriptor_uuid = parse_uuid(&cb_uuid_string(&*descriptor))?;
                                 objects.descriptors.insert(
-                                    descriptor_uuid.to_string(),
+                                    format!("{service_uuid}|{uuid}|{descriptor_uuid}"),
                                     (
                                         CbPtr(descriptor.clone()),
                                         Descriptor {
                                             uuid: descriptor_uuid.clone(),
                                             characteristic_uuid: uuid.clone(),
                                             service_uuid: service_uuid.clone(),
+                                            value: None,
                                         },
                                     ),
                                 );
@@ -1165,6 +1303,7 @@ mod native {
                                     uuid: descriptor_uuid,
                                     characteristic_uuid: uuid.clone(),
                                     service_uuid: service_uuid.clone(),
+                                    value: None,
                                 });
                             }
                         }
@@ -1175,9 +1314,10 @@ mod native {
                             descriptors: descriptors_built,
                             value,
                         };
-                        objects
-                            .characteristics
-                            .insert(uuid.to_string(), (CbPtr(characteristic), built.clone()));
+                        objects.characteristics.insert(
+                            format!("{service_uuid}|{uuid}"),
+                            (CbPtr(characteristic), built.clone()),
+                        );
                         characteristics_built.push(built);
                     }
                 }
@@ -1276,15 +1416,44 @@ mod native {
         }
 
         fn gate(state: AdapterState) -> Result<(), BluetoothError> {
-            let kind = match state {
-                AdapterState::On => return Ok(()),
-                AdapterState::PoweredOff => ErrorKind::PoweredOff,
-                AdapterState::Unauthorized => ErrorKind::Unauthorized,
-                AdapterState::Unsupported => ErrorKind::Unsupported,
-                AdapterState::Resetting => ErrorKind::Resetting,
-                AdapterState::Unknown => ErrorKind::UnknownState,
-            };
-            Err(BluetoothError::new(kind))
+            match state {
+                AdapterState::On => Ok(()),
+                state => Err(BluetoothError::new(unavailable_kind(state))),
+            }
+        }
+
+        async fn wait_until_writable(
+            &self,
+            device: &str,
+            peripheral: &CbPtr<CBPeripheral>,
+        ) -> Result<(), BluetoothError> {
+            let key = format!("{device}|ready");
+            let deadline = Instant::now() + GATT_TIMEOUT;
+            loop {
+                let (waiter_id, waiter) = self.shared.waiters.ready.register(&key);
+                if unsafe { peripheral.get().canSendWriteWithoutResponse() } {
+                    self.shared.waiters.ready.discard(&key, waiter_id);
+                    return Ok(());
+                }
+                settle(
+                    &self.shared.waiters.ready,
+                    &key,
+                    waiter_id,
+                    waiter,
+                    deadline.saturating_duration_since(Instant::now()),
+                )
+                .await?;
+            }
+        }
+    }
+
+    fn unavailable_kind(state: AdapterState) -> ErrorKind {
+        match state {
+            AdapterState::PoweredOff => ErrorKind::PoweredOff,
+            AdapterState::Unauthorized => ErrorKind::Unauthorized,
+            AdapterState::Unsupported => ErrorKind::Unsupported,
+            AdapterState::Resetting => ErrorKind::Resetting,
+            AdapterState::Unknown | AdapterState::On => ErrorKind::UnknownState,
         }
     }
 
@@ -1312,6 +1481,7 @@ mod native {
                         return Err(BluetoothError::new(ErrorKind::InProgress));
                     }
                     let (sender, receiver) = broadcast::channel(32);
+                    locked(&self.shared.scan_error).take();
                     *scan = Some((sender, filter));
                     receiver
                 };
@@ -1337,6 +1507,10 @@ mod native {
             })
         }
 
+        fn take_scan_error(&self) -> Option<BluetoothError> {
+            locked(&self.shared.scan_error).take()
+        }
+
         fn system_devices(
             &self,
             service_uuids: &[Uuid],
@@ -1345,7 +1519,15 @@ mod native {
             Box::pin(async move {
                 let manager = self.manager()?;
                 if uuids.is_empty() {
-                    return Ok(Vec::new());
+                    let known = locked(&self.shared.peripherals);
+                    return Ok(known
+                        .values()
+                        .filter(|peripheral| {
+                            let state: isize = unsafe { msg_send![peripheral.get(), state] };
+                            state == CBPeripheralState::Connected.0
+                        })
+                        .filter_map(|peripheral| unsafe { device_info(peripheral.get()) })
+                        .collect());
                 }
                 let cb_uuids = uuids
                     .iter()
@@ -1361,18 +1543,7 @@ mod native {
                 let mut devices = Vec::new();
                 if let Some(peripherals) = &peripherals {
                     for peripheral in unsafe { array_items::<_, CBPeripheral>(&**peripherals) } {
-                        let id = unsafe { peripheral_id(&*peripheral) };
-                        let Some(id) = id else {
-                            continue;
-                        };
-                        let name = unsafe {
-                            let name: Option<Retained<AnyObject>> = msg_send![&*peripheral, name];
-                            name.map(|name| string_value(&*name))
-                        };
-                        devices.push(DeviceInfo {
-                            id: DeviceId::new(id),
-                            name,
-                        });
+                        devices.extend(unsafe { device_info(&peripheral) });
                     }
                 }
                 Ok(devices)
@@ -1424,7 +1595,17 @@ mod native {
                     return Ok(());
                 };
                 let state: isize = unsafe { msg_send![peripheral.get(), state] };
-                if state != CBPeripheralState::Connected.0 {
+                if state == CBPeripheralState::Disconnected.0 {
+                    return Ok(());
+                }
+                if state == CBPeripheralState::Connecting.0 {
+                    let _: () = unsafe {
+                        msg_send![manager.get(), cancelPeripheralConnection: peripheral.get()]
+                    };
+                    self.shared.waiters.connect.resolve(
+                        &connect_key(id.as_str()),
+                        Err(BluetoothError::new(ErrorKind::Cancelled)),
+                    );
                     return Ok(());
                 }
                 let key = disconnect_key(id.as_str());
@@ -1557,11 +1738,7 @@ mod native {
             Box::pin(async move {
                 let handle = self.characteristic_handle(&id, &characteristic)?;
                 let peripheral = self.peripheral(&id)?;
-                let key = format!(
-                    "{}|{}",
-                    cb_device_key(id.as_str()),
-                    characteristic.uuid.as_str()
-                );
+                let key = attribute_key(&id, &characteristic);
                 let (waiter_id, waiter) = self.shared.waiters.value.register(&key);
                 unsafe { peripheral.get().readValueForCharacteristic(handle.get()) };
                 settle(
@@ -1593,18 +1770,12 @@ mod native {
                     WriteType::WithoutResponse => CBCharacteristicWriteType::WithoutResponse,
                 };
                 if write_type == WriteType::WithoutResponse {
-                    let ready: bool = unsafe { peripheral.get().canSendWriteWithoutResponse() };
-                    if !ready {
-                        return Err(BluetoothError::new(ErrorKind::CharacteristicWriteFailed));
-                    }
+                    self.wait_until_writable(&cb_device_key(id.as_str()), &peripheral)
+                        .await?;
                 }
                 let payload = ns_data(&data)
                     .ok_or_else(|| BluetoothError::new(ErrorKind::CharacteristicWriteFailed))?;
-                let write_key = format!(
-                    "{}|{}",
-                    cb_device_key(id.as_str()),
-                    characteristic.uuid.as_str()
-                );
+                let write_key = attribute_key(&id, &characteristic);
                 let waiter = match write_type {
                     WriteType::WithResponse => {
                         let (waiter_id, waiter) = self.shared.waiters.write.register(&write_key);
@@ -1647,34 +1818,37 @@ mod native {
             Box::pin(async move {
                 let handle = self.characteristic_handle(&id, &characteristic)?;
                 let peripheral = self.peripheral(&id)?;
-                let key = format!(
-                    "{}|{}",
-                    cb_device_key(id.as_str()),
-                    characteristic.uuid.as_str()
-                );
+                let key = attribute_key(&id, &characteristic);
+                let (receiver, created) = {
+                    let mut streams = locked(&self.shared.notify_tx);
+                    let created = !streams.contains_key(&key);
+                    let receiver = streams
+                        .entry(key.clone())
+                        .or_insert_with(|| broadcast::channel(32).0)
+                        .subscribe();
+                    (receiver, created)
+                };
                 let (waiter_id, waiter) = self.shared.waiters.notify_change.register(&key);
                 unsafe {
                     peripheral
                         .get()
                         .setNotifyValue_forCharacteristic(true, handle.get())
                 };
-                settle(
+                let enabled = settle(
                     &self.shared.waiters.notify_change,
                     &key,
                     waiter_id,
                     waiter,
                     GATT_TIMEOUT,
                 )
-                .await?;
-                let mut streams = locked(&self.shared.notify_tx);
-                if !streams.contains_key(&key) {
-                    let (sender, _) = broadcast::channel(32);
-                    streams.insert(key.clone(), sender);
+                .await;
+                if let Err(error) = enabled {
+                    if created {
+                        locked(&self.shared.notify_tx).remove(&key);
+                    }
+                    return Err(error);
                 }
-                Ok(streams
-                    .get(&key)
-                    .map(|sender| sender.subscribe())
-                    .unwrap_or_else(|| broadcast::channel(32).1))
+                Ok(receiver)
             })
         }
 
@@ -1688,11 +1862,7 @@ mod native {
             Box::pin(async move {
                 let handle = self.characteristic_handle(&id, &characteristic)?;
                 let peripheral = self.peripheral(&id)?;
-                let key = format!(
-                    "{}|{}",
-                    cb_device_key(id.as_str()),
-                    characteristic.uuid.as_str()
-                );
+                let key = attribute_key(&id, &characteristic);
                 let subscribed = locked(&self.shared.notify_tx).contains_key(&key);
                 if !subscribed {
                     return Ok(());
@@ -1729,7 +1899,7 @@ mod native {
                 let key = format!(
                     "{}|{}",
                     cb_device_key(id.as_str()),
-                    descriptor.uuid.as_str()
+                    descriptor_path(&descriptor)
                 );
                 let (waiter_id, waiter) = self.shared.waiters.descriptor_read.register(&key);
                 unsafe { peripheral.get().readValueForDescriptor(handle.get()) };
@@ -1761,7 +1931,7 @@ mod native {
                 let key = format!(
                     "{}|{}",
                     cb_device_key(id.as_str()),
-                    descriptor.uuid.as_str()
+                    descriptor_path(&descriptor)
                 );
                 let (waiter_id, waiter) = self.shared.waiters.descriptor_write.register(&key);
                 let _: () = unsafe {
@@ -1798,7 +1968,11 @@ mod native {
         ) -> Result<CbPtr<CBCharacteristic>, BluetoothError> {
             locked(&self.shared.objects)
                 .get(&cb_device_key(id.as_str()))
-                .and_then(|objects| objects.characteristics.get(characteristic.uuid.as_str()))
+                .and_then(|objects| {
+                    objects
+                        .characteristics
+                        .get(&characteristic_path(characteristic))
+                })
                 .map(|(handle, _)| handle.clone())
                 .ok_or_else(|| BluetoothError::new(ErrorKind::CharacteristicNotFound))
         }
@@ -1810,7 +1984,7 @@ mod native {
         ) -> Result<CbPtr<CBDescriptor>, BluetoothError> {
             locked(&self.shared.objects)
                 .get(&cb_device_key(id.as_str()))
-                .and_then(|objects| objects.descriptors.get(descriptor.uuid.as_str()))
+                .and_then(|objects| objects.descriptors.get(&descriptor_path(descriptor)))
                 .map(|(handle, _)| handle.clone())
                 .ok_or_else(|| BluetoothError::new(ErrorKind::DescriptorNotFound))
         }
@@ -1861,6 +2035,7 @@ mod native {
         requests_tx: broadcast::Sender<GattRequest>,
         added: Slots<()>,
         advertising: Slots<()>,
+        ready: Slots<()>,
     }
 
     impl ServerShared {
@@ -1877,6 +2052,7 @@ mod native {
                 requests_tx,
                 added: Slots::new(),
                 advertising: Slots::new(),
+                ready: Slots::new(),
             }
         }
 
@@ -1910,7 +2086,19 @@ mod native {
                     shared
                         .advertising
                         .resolve("advertising", Err(BluetoothError::new(kind)));
+                    locked(&shared.subscribers).clear();
+                    shared.ready.resolve("ready", dropped());
                 }
+                if !matches!(state, AdapterState::On | AdapterState::PoweredOff) {
+                    locked(&shared.services).clear();
+                    locked(&shared.characteristics).clear();
+                    locked(&shared.values).clear();
+                }
+            }
+
+            #[unsafe(method(peripheralManagerIsReadyToUpdateSubscribers:))]
+            fn is_ready_to_update(&self, _manager: &AnyObject) {
+                self.ivars().ready.resolve("ready", Ok(()));
             }
 
             #[unsafe(method(peripheralManagerDidStartAdvertising:error:))]
@@ -2041,22 +2229,17 @@ mod native {
                         continue;
                     };
                     let key = ServerShared::char_key(&service, &characteristic);
-                    let stored_len = locked(&shared.values).get(&key).map_or(0, Vec::len);
-                    let Some(end) = offset.checked_add(data.len()) else {
+                    let fits = offset
+                        .checked_add(data.len())
+                        .is_some_and(|end| end <= MAX_SERVED_VALUE)
+                        && write_at(
+                            locked(&shared.values).entry(key).or_default(),
+                            offset,
+                            &data,
+                        );
+                    if !fits {
                         invalid_offset = true;
                         continue;
-                    };
-                    if offset > stored_len || end > MAX_SERVED_VALUE {
-                        invalid_offset = true;
-                        continue;
-                    }
-                    {
-                        let mut values = locked(&shared.values);
-                        let stored = values.entry(key).or_default();
-                        if stored.len() < end {
-                            stored.resize(end, 0);
-                        }
-                        stored[offset..end].copy_from_slice(&data);
                     }
                     let _ = shared.requests_tx.send(GattRequest {
                         service_uuid: service.clone(),
@@ -2194,6 +2377,19 @@ mod native {
                             build_mutable_characteristic(characteristic)
                         })
                         .collect::<Result<Vec<_>, _>>()?;
+                    let included = {
+                        let added = locked(&self.shared.services);
+                        service
+                            .included_services
+                            .iter()
+                            .map(|uuid| {
+                                added
+                                    .get(uuid.as_str())
+                                    .map(|handle| handle.0.clone())
+                                    .ok_or_else(|| BluetoothError::new(ErrorKind::ServiceNotFound))
+                            })
+                            .collect::<Result<Vec<_>, _>>()?
+                    };
                     let mutable = CbPtr(unsafe {
                         let cb_uuid = cb_uuid(&service.uuid)?;
                         CBMutableService::initWithType_primary(
@@ -2205,6 +2401,12 @@ mod native {
                     if let Some(list) = ns_array(&built) {
                         let _: () =
                             unsafe { msg_send![&**mutable, setCharacteristics: Some(&*list)] };
+                    }
+                    if !included.is_empty()
+                        && let Some(list) = ns_array(&included)
+                    {
+                        let _: () =
+                            unsafe { msg_send![&**mutable, setIncludedServices: Some(&*list)] };
                     }
                     let handles = built.into_iter().map(CbPtr).collect::<Vec<_>>();
                     (mutable, handles)
@@ -2364,31 +2566,44 @@ mod native {
                     .get(&key)
                     .cloned()
                     .ok_or_else(|| BluetoothError::new(ErrorKind::CharacteristicNotFound))?;
-                let subscribers = locked(&self.shared.subscribers)
-                    .get(&key)
-                    .copied()
-                    .unwrap_or(0);
-                if subscribers == 0 {
-                    return Err(BluetoothError::new(
-                        ErrorKind::CharacteristicNotifyChangeFailed,
-                    ));
-                }
                 let payload = ns_data(&data).ok_or_else(|| {
                     BluetoothError::new(ErrorKind::CharacteristicNotifyChangeFailed)
                 })?;
-                let centrals: Option<&AnyObject> = None;
-                let sent: bool = unsafe {
-                    msg_send![
-                        manager.get(),
-                        updateValue: &**payload,
-                        forCharacteristic: handle.get(),
-                        onSubscribedCentrals: centrals
-                    ]
-                };
-                if !sent {
-                    return Err(BluetoothError::new(
-                        ErrorKind::CharacteristicNotifyChangeFailed,
-                    ));
+                let deadline = Instant::now() + GATT_TIMEOUT;
+                loop {
+                    let subscribers = locked(&self.shared.subscribers)
+                        .get(&key)
+                        .copied()
+                        .unwrap_or(0);
+                    if subscribers == 0 {
+                        return Err(BluetoothError::new(
+                            ErrorKind::CharacteristicNotifyChangeFailed,
+                        ));
+                    }
+                    let (waiter_id, waiter) = self.shared.ready.register("ready");
+                    let sent: bool = {
+                        let centrals: Option<&AnyObject> = None;
+                        unsafe {
+                            msg_send![
+                                manager.get(),
+                                updateValue: &**payload,
+                                forCharacteristic: handle.get(),
+                                onSubscribedCentrals: centrals
+                            ]
+                        }
+                    };
+                    if sent {
+                        self.shared.ready.discard("ready", waiter_id);
+                        break;
+                    }
+                    settle(
+                        &self.shared.ready,
+                        "ready",
+                        waiter_id,
+                        waiter,
+                        deadline.saturating_duration_since(Instant::now()),
+                    )
+                    .await?;
                 }
                 locked(&self.shared.values).insert(key, data.to_vec());
                 Ok(())
@@ -2405,6 +2620,15 @@ mod native {
     unsafe fn build_mutable_characteristic(
         characteristic: &Characteristic,
     ) -> Result<Retained<CBMutableCharacteristic>, BluetoothError> {
+        if characteristic
+            .properties
+            .contains(CharacteristicProperties::BROADCAST)
+            || characteristic
+                .properties
+                .contains(CharacteristicProperties::EXTENDED_PROPERTIES)
+        {
+            return Err(BluetoothError::new(ErrorKind::Unsupported));
+        }
         unsafe {
             let uuid = cb_uuid(&characteristic.uuid)?;
             let properties =
@@ -2423,11 +2647,10 @@ mod native {
                 None,
                 permissions,
             );
-            let descriptors = characteristic
-                .descriptors
-                .iter()
-                .map(|descriptor| build_mutable_descriptor(&descriptor.uuid))
-                .collect::<Result<Vec<_>, _>>()?;
+            let mut descriptors = Vec::new();
+            for descriptor in &characteristic.descriptors {
+                descriptors.extend(build_mutable_descriptor(descriptor)?);
+            }
             if let Some(list) = ns_array(&descriptors) {
                 let _: () = msg_send![&*built, setDescriptors: Some(&*list)];
             }
@@ -2436,16 +2659,25 @@ mod native {
     }
 
     unsafe fn build_mutable_descriptor(
-        uuid: &Uuid,
-    ) -> Result<Retained<CBMutableDescriptor>, BluetoothError> {
+        descriptor: &Descriptor,
+    ) -> Result<Option<Retained<CBMutableDescriptor>>, BluetoothError> {
+        let served = cb_descriptor_value(
+            descriptor.uuid.as_str(),
+            descriptor.value.as_deref().unwrap_or_default(),
+        )
+        .map_err(BluetoothError::new)?;
+        let value = match served {
+            None => return Ok(None),
+            Some(CbDescriptorValue::Text(text)) => ns_string(&text).ok_or_else(backend_error)?,
+            Some(CbDescriptorValue::Bytes(bytes)) => ns_data(&bytes).ok_or_else(backend_error)?.0,
+        };
         unsafe {
-            let cb_uuid = cb_uuid(uuid)?;
-            let value = ns_string("").ok_or_else(backend_error)?;
-            Ok(CBMutableDescriptor::initWithType_value(
+            let cb_uuid = cb_uuid(&descriptor.uuid)?;
+            Ok(Some(CBMutableDescriptor::initWithType_value(
                 CBMutableDescriptor::alloc(),
                 &cb_uuid,
                 Some(&*value),
-            ))
+            )))
         }
     }
 

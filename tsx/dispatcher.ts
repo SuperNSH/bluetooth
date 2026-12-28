@@ -1,3 +1,5 @@
+import { asBluetoothError } from "./errors";
+
 export interface DispatcherScanFilter {
   serviceUuids?: string[];
   deviceIds?: string[];
@@ -44,6 +46,7 @@ export interface DispatcherEvent {
   connected?: boolean | null;
   notification?: DispatcherNotification | null;
   request?: DispatcherGattRequest | null;
+  errorCode?: string | null;
 }
 
 export type DispatcherConnectionEvent =
@@ -299,7 +302,8 @@ export class Dispatcher {
       case "scanEnded": {
         const scan = this.scan;
         if (scan !== null && event.scanId === scan.id) {
-          scan.channel.close();
+          if (event.errorCode != null) scan.channel.fail(asBluetoothError({ code: event.errorCode }));
+          else scan.channel.close();
           this.scan = null;
         }
         return;

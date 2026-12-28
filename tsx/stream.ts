@@ -10,6 +10,7 @@ export class Broadcast<T> {
   private readonly ring: Array<T | undefined> = new Array<T | undefined>(CAPACITY);
   private sent = 0;
   private closed = false;
+  private failure: BluetoothError | undefined;
   private waiters: Array<() => void> = [];
 
   send(value: T): void {
@@ -23,6 +24,12 @@ export class Broadcast<T> {
     if (this.closed) return;
     this.closed = true;
     this.wake();
+  }
+
+  fail(error: BluetoothError): void {
+    if (this.closed) return;
+    this.failure = error;
+    this.close();
   }
 
   private wake(): void {
@@ -49,6 +56,7 @@ export class Broadcast<T> {
             }
             if (feed.closed) {
               finished = true;
+              if (feed.failure !== undefined) throw feed.failure;
               return done();
             }
             await new Promise<void>((resolve) => {

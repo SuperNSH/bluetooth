@@ -5,6 +5,7 @@ import {
   parseUuid,
   platformServer,
   Server,
+  unsupportedBackend,
   type MemoryServerBackend,
 } from "nsh-bluetooth";
 import {
@@ -35,7 +36,7 @@ test("advertise_twice_in_progress", async () => {
 });
 
 test("advertise_unsupported_on_platform", async () => {
-  const fallback = platformServer();
+  const fallback = platformServer(unsupportedBackend);
   await expectReject(fallback.advertise({ serviceUuids: [] }), "ERR_BLUETOOTH_UNSUPPORTED");
   await expect(fallback.isAdvertising()).resolves.toBe(false);
   await expectReject(fallback.advertise({ serviceUuids: [] }), "ERR_BLUETOOTH_UNSUPPORTED");

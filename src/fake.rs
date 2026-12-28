@@ -1,15 +1,16 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     future::ready,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, oneshot};
 
 use crate::backend::{
     AdapterState, AdvertiseOptions, BackendFuture, CentralBackend, Characteristic,
     CharacteristicProperties, ConnectionEvent, Descriptor, DeviceId, DeviceInfo, GattRequest,
-    ScanFilter, ScanResult, ServerBackend, Service, Uuid, ValueNotification, WriteType,
+    RequestDeviceOptions, ScanFilter, ScanResult, ServerBackend, Service, Uuid, ValueNotification,
+    WriteType,
 };
 use crate::error::{BluetoothError, ErrorKind};
 
@@ -64,6 +65,11 @@ struct FakeState {
     connection_tx: broadcast::Sender<ConnectionEvent>,
     mtu: u16,
     fails: VecDeque<(FakeOp, BluetoothError)>,
+    scan_error: Option<BluetoothError>,
+    held: HashSet<DeviceId>,
+    pending: Vec<(DeviceId, oneshot::Sender<Result<(), BluetoothError>>)>,
+    cancelled_connects: Vec<DeviceId>,
+    requested: Vec<RequestDeviceOptions>,
 }
 
 struct FakeDevice {
@@ -168,6 +174,11 @@ impl FakeBackend {
                 connection_tx: broadcast::channel(CHANNEL_CAPACITY).0,
                 mtu: DEFAULT_MTU,
                 fails: VecDeque::new(),
+                scan_error: None,
+                held: HashSet::new(),
+                pending: Vec::new(),
+                cancelled_connects: Vec::new(),
+                requested: Vec::new(),
             }),
         })
     }
@@ -245,6 +256,25 @@ impl FakeBackend {
     pub fn inject_connection_event(&self, event: ConnectionEvent) {
         let _ = self.lock().connection_tx.send(event);
     }
+
+    pub fn fail_scan(&self, error: BluetoothError) {
+        let mut state = self.lock();
+        state.scanning = None;
+        state.scan_error = Some(error);
+        state.scan_tx = broadcast::channel(CHANNEL_CAPACITY).0;
+    }
+
+    pub fn hold_connect(&self, id: &DeviceId) {
+        self.lock().held.insert(id.clone());
+    }
+
+    pub fn cancelled_connects(&self) -> Vec<DeviceId> {
+        self.lock().cancelled_connects.clone()
+    }
+
+    pub fn device_requests(&self) -> Vec<RequestDeviceOptions> {
+        self.lock().requested.clone()
+    }
 }
 
 impl CentralBackend for FakeBackend {
@@ -278,6 +308,7 @@ impl CentralBackend for FakeBackend {
             return Box::pin(ready(Err(BluetoothError::new(ErrorKind::InProgress))));
         }
         let (scan_tx, receiver) = broadcast::channel(CHANNEL_CAPACITY);
+        state.scan_error = None;
         state.scanning = Some(filter);
         state.scan_tx = scan_tx;
         Box::pin(ready(Ok(receiver)))
@@ -293,6 +324,35 @@ impl CentralBackend for FakeBackend {
         Box::pin(ready(Ok(())))
     }
 
+    fn take_scan_error(&self) -> Option<BluetoothError> {
+        self.lock().scan_error.take()
+    }
+
+    fn request_device(
+        &self,
+        options: RequestDeviceOptions,
+    ) -> BackendFuture<'_, Result<DeviceInfo, BluetoothError>> {
+        let mut state = self.lock();
+        state.requested.push(options.clone());
+        let mut ids: Vec<&DeviceId> = state.devices.keys().collect();
+        ids.sort_by_key(|id| id.as_str());
+        let chosen =
+            ids.into_iter()
+                .find(|id| {
+                    let device = &state.devices[*id];
+                    options.filters.is_empty()
+                        || options.filters.iter().any(|filter| {
+                            filter.matches(device.name.as_deref(), &device.service_uuids)
+                        })
+                })
+                .map(|id| DeviceInfo {
+                    id: id.clone(),
+                    name: state.devices[id].name.clone(),
+                })
+                .ok_or_else(|| BluetoothError::new(ErrorKind::Cancelled));
+        Box::pin(ready(chosen))
+    }
+
     fn system_devices(
         &self,
         service_uuids: &[Uuid],
@@ -305,11 +365,12 @@ impl CentralBackend for FakeBackend {
             .devices
             .iter()
             .filter(|(_, device)| {
-                service_uuids.is_empty()
-                    || device
-                        .service_uuids
-                        .iter()
-                        .any(|uuid| service_uuids.contains(uuid))
+                device.connected
+                    && (service_uuids.is_empty()
+                        || device
+                            .service_uuids
+                            .iter()
+                            .any(|uuid| service_uuids.contains(uuid)))
             })
             .map(|(id, device)| DeviceInfo {
                 id: id.clone(),
@@ -324,6 +385,7 @@ impl CentralBackend for FakeBackend {
         if let Some(error) = state.take_fail(FakeOp::Connect) {
             return Box::pin(ready(Err(error)));
         }
+        let held = state.held.contains(id);
         let device = match state.devices.get_mut(id) {
             Some(device) => device,
             None => return Box::pin(ready(Err(BluetoothError::new(ErrorKind::DeviceNotFound)))),
@@ -331,7 +393,26 @@ impl CentralBackend for FakeBackend {
         if device.connected {
             return Box::pin(ready(Err(BluetoothError::new(ErrorKind::AlreadyConnected))));
         }
+        if held {
+            let (answer, waiting) = oneshot::channel();
+            state.pending.push((id.clone(), answer));
+            return Box::pin(async move {
+                waiting
+                    .await
+                    .unwrap_or_else(|_| Err(BluetoothError::new(ErrorKind::Cancelled)))
+            });
+        }
         device.connected = true;
+        Box::pin(ready(Ok(())))
+    }
+
+    fn cancel_connect(&self, id: &DeviceId) -> BackendFuture<'_, Result<(), BluetoothError>> {
+        let mut state = self.lock();
+        state.cancelled_connects.push(id.clone());
+        state.pending.retain(|(waiting, _)| waiting != id);
+        if let Some(device) = state.devices.get_mut(id) {
+            device.connected = false;
+        }
         Box::pin(ready(Ok(())))
     }
 
@@ -654,6 +735,16 @@ impl FakeServerBackend {
         let _ = self.lock().request_tx.send(request);
     }
 
+    pub fn simulate_advertising_stopped(&self) {
+        self.lock().advertising = false;
+    }
+
+    pub fn simulate_adapter_reset(&self) {
+        let mut state = self.lock();
+        state.advertising = false;
+        state.services.clear();
+    }
+
     pub fn captured_values(&self) -> Vec<(Uuid, Uuid, Vec<u8>)> {
         self.lock().captured.clone()
     }
@@ -676,6 +767,13 @@ impl ServerBackend for FakeServerBackend {
             .any(|known| known.uuid == service.uuid)
         {
             return Box::pin(ready(Err(BluetoothError::new(ErrorKind::ServerFailed))));
+        }
+        let missing = service
+            .included_services
+            .iter()
+            .any(|included| state.services.iter().all(|known| known.uuid != *included));
+        if missing {
+            return Box::pin(ready(Err(BluetoothError::new(ErrorKind::ServiceNotFound))));
         }
         state.services.push(service);
         Box::pin(ready(Ok(())))
@@ -788,6 +886,7 @@ mod tests {
                     uuid: Uuid::parse("2902").unwrap(),
                     characteristic_uuid: Uuid::parse("2A37").unwrap(),
                     service_uuid: Uuid::parse("180D").unwrap(),
+                    value: None,
                 }],
                 value: Some(vec![6, 66]),
             }],
@@ -913,6 +1012,7 @@ mod tests {
             uuid: Uuid::parse("2902").unwrap(),
             characteristic_uuid: Uuid::parse("2A37").unwrap(),
             service_uuid: Uuid::parse("180D").unwrap(),
+            value: None,
         };
         fake.write_descriptor(&id, &descriptor, &[1, 0])
             .await
@@ -933,6 +1033,7 @@ mod tests {
             uuid: Uuid::parse("2901").unwrap(),
             characteristic_uuid: Uuid::parse("2A37").unwrap(),
             service_uuid: Uuid::parse("180D").unwrap(),
+            value: None,
         };
         fake.connect(&id).await.unwrap();
         assert_eq!(
@@ -1038,6 +1139,9 @@ mod tests {
         let fake = FakeBackend::new();
         fake.add_scanned_device(scan_result("watch", "180D"));
         fake.add_scanned_device(scan_result("sensor", "181A"));
+        assert!(fake.system_devices(&[]).await.unwrap().is_empty());
+        fake.connect(&DeviceId::new("watch")).await.unwrap();
+        fake.connect(&DeviceId::new("sensor")).await.unwrap();
         let all = fake.system_devices(&[]).await.unwrap();
         assert_eq!(all.len(), 2);
         let heart = fake

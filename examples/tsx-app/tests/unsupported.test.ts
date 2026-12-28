@@ -52,7 +52,8 @@ test("unsupported_platform_codes_every_call", async () => {
   for (const stream of [backend.stateChanges(), backend.connectionEvents(), backend.requests()]) {
     await expectReject(stream[Symbol.asyncIterator]().next(), "ERR_BLUETOOTH_UNSUPPORTED");
   }
-  await expectReject(platformCentral().scan({}), "ERR_BLUETOOTH_UNSUPPORTED");
-  await expectReject(platformServer().advertise({ serviceUuids: [] }), "ERR_BLUETOOTH_UNSUPPORTED");
-  await expect(platformCentral().isSupported()).resolves.toBe(false);
+  await expectReject(platformCentral(backend).scan({}), "ERR_BLUETOOTH_UNSUPPORTED");
+  await expectReject(platformCentral(backend).requestDevice(), "ERR_BLUETOOTH_UNSUPPORTED");
+  await expectReject(platformServer(backend).advertise({ serviceUuids: [] }), "ERR_BLUETOOTH_UNSUPPORTED");
+  await expect(platformCentral(backend).isSupported()).resolves.toBe(false);
 });

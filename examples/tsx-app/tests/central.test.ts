@@ -113,6 +113,9 @@ test("state_stream_reports_resetting_and_unknown", async () => {
 test("systemDevices lists known devices filtered by service uuid", async () => {
   memory.addScannedDevice(mkScan("dev-1", ["180f"], "band"));
   memory.addScannedDevice(mkScan("dev-2", ["180d"]));
+  expect(await central.systemDevices([])).toHaveLength(0);
+  await central.device("dev-1").connect();
+  await central.device("dev-2").connect();
   expect(await central.systemDevices([])).toHaveLength(2);
   const filtered = await central.systemDevices([parseUuid("180f")]);
   expect(filtered).toEqual([{ id: deviceId("dev-1"), name: "band" }]);

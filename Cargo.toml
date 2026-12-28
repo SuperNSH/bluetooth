@@ -32,9 +32,10 @@ NSBluetoothAlwaysUsageDescription = "The app uses Bluetooth to find and connect 
 [package.metadata.nsh.android]
 libraries = ["android/nsh-bluetooth.jar"]
 permissions = [
-    "android.permission.BLUETOOTH",
-    "android.permission.BLUETOOTH_ADMIN",
-    "android.permission.BLUETOOTH_SCAN",
+    { name = "android.permission.BLUETOOTH", maxSdkVersion = 30 },
+    { name = "android.permission.BLUETOOTH_ADMIN", maxSdkVersion = 30 },
+    { name = "android.permission.ACCESS_FINE_LOCATION", maxSdkVersion = 30 },
+    { name = "android.permission.BLUETOOTH_SCAN", usesPermissionFlags = "neverForLocation" },
     "android.permission.BLUETOOTH_CONNECT",
     "android.permission.BLUETOOTH_ADVERTISE",
 ]
@@ -79,13 +80,16 @@ objc2-core-bluetooth = { version = "0.3.2", default-features = false, features =
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.22.4"
+libc = "0.2.191"
 ndk-context = "0.1.1"
+nsh-platform-android = { version = "0.11.1", default-features = false }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62.2", features = [
     "Devices_Bluetooth",
     "Devices_Bluetooth_Advertisement",
     "Devices_Bluetooth_GenericAttributeProfile",
+    "Devices_Enumeration",
     "Devices_Radios",
     "Foundation",
     "Foundation_Collections",
@@ -101,6 +105,10 @@ futures = "0.3"
 # NSH 0.10's web runtime is built with wasm-bindgen 0.2.129; a caret bump breaks its function table check.
 js-sys = "=0.3.106"
 wasm-bindgen = "=0.2.129"
+wasm-bindgen-futures = "=0.4.79"
+
+[target.'cfg(target_family = "wasm")'.dev-dependencies]
+wasm-bindgen-test = "=0.3.79"
 
 [dev-dependencies]
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "macros", "time", "sync"] }

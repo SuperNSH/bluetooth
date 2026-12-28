@@ -20,6 +20,7 @@ import type {
   DeviceId,
   DeviceInfo,
   GattRequest,
+  RequestDeviceOptions,
   ScanFilter,
   ScanResult,
   Service,
@@ -67,6 +68,7 @@ function toNativeDescriptor(descriptor: Descriptor): NativeDescriptor {
     uuid: descriptor.uuid,
     characteristicUuid: descriptor.characteristicUuid,
     serviceUuid: descriptor.serviceUuid,
+    value: descriptor.value,
   };
 }
 
@@ -75,6 +77,7 @@ function fromNativeDescriptor(descriptor: NativeDescriptor): Descriptor {
     uuid: descriptor.uuid as Uuid,
     characteristicUuid: descriptor.characteristicUuid as Uuid,
     serviceUuid: descriptor.serviceUuid as Uuid,
+    value: descriptor.value == null ? undefined : new Uint8Array(descriptor.value),
   };
 }
 
@@ -229,6 +232,24 @@ class RustBackend implements CentralBackend, ServerBackend {
 
   connect(id: DeviceId): Promise<void> {
     return this.settle(() => this.native.connect(id));
+  }
+
+  cancelConnect(id: DeviceId): Promise<void> {
+    return this.settle(() => this.native.cancelConnect(id));
+  }
+
+  requestDevice(options: RequestDeviceOptions): Promise<DeviceInfo> {
+    return this.settle(async () => {
+      const device = await this.native.requestDevice({
+        filters: (options.filters ?? []).map((filter) => ({
+          serviceUuids: (filter.serviceUuids ?? []).map(String),
+          name: filter.name,
+          namePrefix: filter.namePrefix,
+        })),
+        optionalServices: (options.optionalServices ?? []).map(String),
+      });
+      return { id: device.id as DeviceId, name: device.name ?? undefined };
+    });
   }
 
   disconnect(id: DeviceId): Promise<void> {

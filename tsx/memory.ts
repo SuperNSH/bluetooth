@@ -10,6 +10,7 @@ import type {
   DeviceId,
   DeviceInfo,
   GattRequest,
+  RequestDeviceOptions,
   ScanFilter,
   ScanResult,
   Service,
@@ -17,7 +18,14 @@ import type {
   ValueNotification,
   WriteType,
 } from "./types";
-import { cloneCharacteristic, cloneService, cloneServices, parseUuid, scanFilterMatches } from "./types";
+import {
+  cloneCharacteristic,
+  cloneService,
+  cloneServices,
+  deviceFilterMatches,
+  parseUuid,
+  scanFilterMatches,
+} from "./types";
 
 export type FakeOp =
   | "adapterState"
@@ -27,6 +35,8 @@ export type FakeOp =
   | "systemDevices"
   | "connect"
   | "disconnect"
+  | "cancelConnect"
+  | "requestDevice"
   | "isConnected"
   | "readRssi"
   | "requestMtu"
@@ -74,10 +84,17 @@ export interface MemoryCentralBackend extends CentralBackend {
   holdConnect(deviceId: string): void;
   finishConnect(deviceId: string, connected: boolean): boolean;
   writes(): RecordedWrite[];
+  failScan(error: BluetoothError): void;
+  cancelledConnects(): DeviceId[];
+  deviceRequests(): RequestDeviceOptions[];
+  cancelConnect(id: DeviceId): Promise<void>;
+  requestDevice(options: RequestDeviceOptions): Promise<DeviceInfo>;
 }
 
 export interface MemoryServerBackend extends ServerBackend {
   failNextServer(op: ServerOp, error: BluetoothError): void;
+  simulateAdvertisingStopped(): void;
+  simulateAdapterReset(): void;
   injectRequest(request: GattRequest): void;
   capturedValues(): CapturedValue[];
   subscriberCount(serviceUuid: string, characteristicUuid: string): number;
@@ -127,6 +144,14 @@ export function createMemoryBackend(): MemoryCentralBackend {
   const heldConnects = new Set<string>();
   const pendingConnects: HeldConnect[] = [];
   let negotiatedMtu = 185;
+  const cancelledLog: DeviceId[] = [];
+  const requestLog: RequestDeviceOptions[] = [];
+  const abortHeld = (deviceId: string): void => {
+    for (const held of pendingConnects.filter((candidate) => candidate.deviceId === deviceId)) {
+      pendingConnects.splice(pendingConnects.indexOf(held), 1);
+      held.reject(bluetoothError("ERR_BLUETOOTH_CANCELLED"));
+    }
+  };
 
   const scripted = (op: FakeOp): BluetoothError | undefined => failures.get(op)?.shift();
   const subscriptionKey = (serviceUuid: string, characteristicUuid: string): string =>
@@ -207,6 +232,7 @@ export function createMemoryBackend(): MemoryCentralBackend {
       const wanted = uuids.map((uuid) => uuid as string);
       const infos: DeviceInfo[] = [];
       for (const [id, device] of devices) {
+        if (!device.connected) continue;
         const matches =
           wanted.length === 0 || device.serviceUuids.some((uuid) => wanted.includes(uuid as string));
         if (matches) infos.push({ id: id as DeviceId, name: device.name });
@@ -236,9 +262,33 @@ export function createMemoryBackend(): MemoryCentralBackend {
       return Promise.resolve();
     },
 
+    requestDevice: async (options: RequestDeviceOptions) => {
+      const error = scripted("requestDevice");
+      if (error !== undefined) throw error;
+      requestLog.push(options);
+      const filters = options.filters ?? [];
+      for (const id of [...devices.keys()].sort()) {
+        const device = devices.get(id)!;
+        if (filters.length === 0 || filters.some((filter) => deviceFilterMatches(filter, device))) {
+          return { id: id as DeviceId, name: device.name };
+        }
+      }
+      throw bluetoothError("ERR_BLUETOOTH_CANCELLED");
+    },
+
+    cancelConnect: async (deviceId: DeviceId) => {
+      const error = scripted("cancelConnect");
+      if (error !== undefined) throw error;
+      cancelledLog.push(deviceId);
+      abortHeld(deviceId);
+      const device = devices.get(deviceId);
+      if (device !== undefined) device.connected = false;
+    },
+
     disconnect: async (deviceId: DeviceId) => {
       const error = scripted("disconnect");
       if (error !== undefined) throw error;
+      abortHeld(deviceId);
       const device = devices.get(deviceId);
       if (device !== undefined) device.connected = false;
     },
@@ -320,7 +370,8 @@ export function createMemoryBackend(): MemoryCentralBackend {
       if (error !== undefined) throw error;
       const device = connectedDevice(deviceId);
       if (!hasDescriptor(device, descriptor)) throw bluetoothError("ERR_BLUETOOTH_DESCRIPTOR_NOT_FOUND");
-      return copyBytes(device.descriptorValues.get(descriptorKey(descriptor)) ?? new Uint8Array(0));
+      const known = device.descriptorValues.get(descriptorKey(descriptor)) ?? descriptor.value;
+      return copyBytes(known ?? new Uint8Array(0));
     },
 
     writeDescriptor: async (deviceId: DeviceId, descriptor: Descriptor, value: Uint8Array) => {
@@ -398,6 +449,16 @@ export function createMemoryBackend(): MemoryCentralBackend {
     },
 
     writes: () => writeLog.map((write) => ({ ...write, value: copyBytes(write.value) })),
+
+    failScan: (error: BluetoothError) => {
+      scanFilter = null;
+      scanFeed?.fail(error);
+      scanFeed = null;
+    },
+
+    cancelledConnects: () => [...cancelledLog],
+
+    deviceRequests: () => [...requestLog],
   };
 }
 
@@ -426,6 +487,9 @@ export function createMemoryServerBackend(): MemoryServerBackend {
       const error = scripted("addService");
       if (error !== undefined) throw error;
       if (findService(service.uuid) !== undefined) throw bluetoothError("ERR_BLUETOOTH_SERVER_FAILED");
+      if (service.includedServices.some((uuid) => findService(uuid) === undefined)) {
+        throw bluetoothError("ERR_BLUETOOTH_SERVICE_NOT_FOUND");
+      }
       services.push(cloneService(service));
     },
 
@@ -491,6 +555,15 @@ export function createMemoryServerBackend(): MemoryServerBackend {
 
     injectRequest: (request: GattRequest) => {
       requestFeed.send(request);
+    },
+
+    simulateAdvertisingStopped: () => {
+      advertising = false;
+    },
+
+    simulateAdapterReset: () => {
+      advertising = false;
+      services.length = 0;
     },
 
     capturedValues: () => captured.map((entry) => ({ ...entry, value: copyBytes(entry.value) })),

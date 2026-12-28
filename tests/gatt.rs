@@ -35,9 +35,10 @@ fn heart_rate_services() -> Vec<Service> {
             service_uuid: Uuid::parse("180D").unwrap(),
             properties: CharacteristicProperties::from_bits(0x12),
             descriptors: vec![Descriptor {
-                uuid: Uuid::parse("2902").unwrap(),
+                uuid: Uuid::parse("2901").unwrap(),
                 characteristic_uuid: Uuid::parse("2A37").unwrap(),
                 service_uuid: Uuid::parse("180D").unwrap(),
+                value: None,
             }],
             value: Some(vec![6, 66]),
         }],
@@ -124,9 +125,10 @@ async fn unknown_uuids_not_found() {
     assert_eq!(error.code(), "ERR_BLUETOOTH_CHARACTERISTIC_NOT_FOUND");
 
     let missing = Descriptor {
-        uuid: Uuid::parse("2901").unwrap(),
+        uuid: Uuid::parse("2904").unwrap(),
         characteristic_uuid: Uuid::parse("2A37").unwrap(),
         service_uuid: Uuid::parse("180D").unwrap(),
+        value: None,
     };
     let error = resolves(device.read_descriptor(&missing))
         .await
@@ -140,10 +142,7 @@ async fn unknown_uuids_not_found() {
 #[tokio::test]
 async fn characteristic_read_write_failures() {
     let (fake, device) = discovered_watch().await;
-    let characteristic = device
-        .characteristic(Uuid::parse("2A37").unwrap())
-        .unwrap()
-        .clone();
+    let characteristic = device.characteristic(Uuid::parse("2A37").unwrap()).unwrap();
 
     fake.fail_next(
         FakeOp::ReadCharacteristic,
@@ -180,10 +179,7 @@ async fn characteristic_read_write_failures() {
 #[tokio::test]
 async fn subscribe_receives_notifications() {
     let (fake, device) = discovered_watch().await;
-    let characteristic = device
-        .characteristic(Uuid::parse("2A37").unwrap())
-        .unwrap()
-        .clone();
+    let characteristic = device.characteristic(Uuid::parse("2A37").unwrap()).unwrap();
     let mut notifications = resolves(device.subscribe_characteristic(&characteristic))
         .await
         .unwrap();
@@ -197,10 +193,7 @@ async fn subscribe_receives_notifications() {
 #[tokio::test]
 async fn subscribe_unsubscribe_idempotent() {
     let (fake, device) = discovered_watch().await;
-    let characteristic = device
-        .characteristic(Uuid::parse("2A37").unwrap())
-        .unwrap()
-        .clone();
+    let characteristic = device.characteristic(Uuid::parse("2A37").unwrap()).unwrap();
     let mut first = resolves(device.subscribe_characteristic(&characteristic))
         .await
         .unwrap();
@@ -223,10 +216,7 @@ async fn subscribe_unsubscribe_idempotent() {
 #[tokio::test]
 async fn write_without_response_records_type() {
     let (_fake, device) = discovered_watch().await;
-    let characteristic = device
-        .characteristic(Uuid::parse("2A37").unwrap())
-        .unwrap()
-        .clone();
+    let characteristic = device.characteristic(Uuid::parse("2A37").unwrap()).unwrap();
     resolves(device.write_characteristic(&characteristic, &[7, 77], WriteType::WithoutResponse))
         .await
         .unwrap();

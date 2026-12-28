@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use crate::backend::{AdapterState, CentralBackend, CharacteristicProperties, ServerBackend};
 use crate::error::ErrorKind;
+use crate::gatt_value::manufacturer_data;
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn bluez_error_to_kind(name: &str) -> Option<ErrorKind> {
@@ -27,6 +28,17 @@ fn bluez_error_to_kind(name: &str) -> Option<ErrorKind> {
         "IndicationUnconfirmed" => Some(ErrorKind::Timeout),
         _ => None,
     }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn dbus_error_means_no_bluez(name: &str) -> bool {
+    matches!(
+        name,
+        "org.freedesktop.DBus.Error.ServiceUnknown"
+            | "org.freedesktop.DBus.Error.NameHasNoOwner"
+            | "org.freedesktop.systemd1.NoSuchUnit"
+            | "org.freedesktop.systemd1.UnitMasked"
+    ) || name.starts_with("org.freedesktop.DBus.Error.Spawn.")
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -69,12 +81,12 @@ fn manufacturer_data_to_bytes(entries: &[(u16, Vec<u8>)]) -> Option<Vec<u8>> {
     }
     let mut sorted: Vec<&(u16, Vec<u8>)> = entries.iter().collect();
     sorted.sort_by_key(|(id, _)| *id);
-    let mut bytes = Vec::new();
-    for (id, data) in sorted {
-        bytes.extend_from_slice(&id.to_le_bytes());
-        bytes.extend_from_slice(data);
-    }
-    Some(bytes)
+    Some(
+        sorted
+            .into_iter()
+            .flat_map(|(id, data)| manufacturer_data(*id, data))
+            .collect(),
+    )
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -123,8 +135,8 @@ mod native {
             local::{
                 Application, ApplicationHandle, Characteristic as LocalCharacteristic,
                 CharacteristicNotifier, CharacteristicNotify, CharacteristicNotifyMethod,
-                CharacteristicRead, CharacteristicWrite, CharacteristicWriteMethod, ReqError,
-                Service as LocalService,
+                CharacteristicRead, CharacteristicWrite, CharacteristicWriteMethod,
+                Descriptor as LocalDescriptor, DescriptorRead, ReqError, Service as LocalService,
             },
             remote::{
                 Characteristic as RemoteCharacteristic, CharacteristicWriteRequest,
@@ -141,7 +153,7 @@ mod native {
 
     use super::{
         bluez_error_to_kind, bluez_flags_to_properties, bluez_powered_to_adapter_state, clamp_dbm,
-        manufacturer_data_to_bytes,
+        dbus_error_means_no_bluez, manufacturer_data_to_bytes,
     };
     use crate::backend::{
         AdapterState, AdvertiseOptions, AdvertisementData, BackendFuture, CentralBackend,
@@ -150,12 +162,16 @@ mod native {
         Uuid, ValueNotification, WriteType,
     };
     use crate::error::{BluetoothError, ErrorKind};
+    use crate::gatt_value::{is_automatic_descriptor, write_at};
 
     const OP_TIMEOUT: Duration = Duration::from_secs(30);
     const NOTIFY_POLL_INTERVAL: Duration = Duration::from_millis(500);
     const CHANNEL_CAPACITY: usize = 32;
 
     type ValueMap = Arc<Mutex<HashMap<(Uuid, Uuid), Vec<u8>>>>;
+    type CharacteristicKey = (Uuid, Uuid);
+    type DescriptorKey = (Uuid, Uuid, Uuid);
+    type Subscriptions = Arc<Mutex<HashMap<(String, Uuid, Uuid), Subscription>>>;
     type NotifierEntry = Arc<AsyncMutex<Option<CharacteristicNotifier>>>;
 
     fn error_name(error: &BluezError) -> String {
@@ -202,10 +218,15 @@ mod native {
                 .map_err(|_| BluetoothError::new(ErrorKind::Unsupported))?;
             match session.default_adapter().await {
                 Ok(adapter) => Ok(adapter),
-                Err(error) => match error.kind {
-                    BluezErrorKind::NotFound => Err(BluetoothError::new(ErrorKind::Unsupported)),
-                    _ => Err(BluetoothError::new(ErrorKind::Backend)),
-                },
+                Err(error) => Err(BluetoothError::new(match &error.kind {
+                    BluezErrorKind::NotFound => ErrorKind::Unsupported,
+                    BluezErrorKind::Internal(InternalErrorKind::DBus(name))
+                        if dbus_error_means_no_bluez(name) =>
+                    {
+                        ErrorKind::Unsupported
+                    }
+                    _ => ErrorKind::Backend,
+                })),
             }
         })
         .await
@@ -226,8 +247,8 @@ mod native {
     #[derive(Default)]
     struct DiscoveredServices {
         services: Vec<Service>,
-        characteristics: HashMap<Uuid, RemoteCharacteristic>,
-        descriptors: HashMap<(Uuid, Uuid), RemoteDescriptor>,
+        characteristics: HashMap<CharacteristicKey, RemoteCharacteristic>,
+        descriptors: HashMap<DescriptorKey, RemoteDescriptor>,
     }
 
     async fn walk_services(
@@ -272,16 +293,23 @@ mod native {
                         uuid: to_our_uuid(&bluez(remote_desc.uuid().await, fallback)?)?,
                         characteristic_uuid: char_uuid.clone(),
                         service_uuid: service_uuid.clone(),
+                        value: None,
                     };
                     out.descriptors.insert(
-                        (char_uuid.clone(), descriptor.uuid.clone()),
+                        (
+                            service_uuid.clone(),
+                            char_uuid.clone(),
+                            descriptor.uuid.clone(),
+                        ),
                         remote_desc.clone(),
                     );
                     descriptors.push(descriptor);
                 }
                 let value = bluez(remote_char.cached_value().await, fallback).ok();
-                out.characteristics
-                    .insert(char_uuid.clone(), remote_char.clone());
+                out.characteristics.insert(
+                    (service_uuid.clone(), char_uuid.clone()),
+                    remote_char.clone(),
+                );
                 characteristics.push(Characteristic {
                     uuid: char_uuid,
                     service_uuid: service_uuid.clone(),
@@ -305,7 +333,6 @@ mod native {
             return Ok(None);
         };
         let name = device.name().await?;
-        let alias = device.alias().await.ok().filter(|alias| !alias.is_empty());
         let tx_power = device.tx_power().await?;
         let uuids = device.uuids().await?.unwrap_or_default();
         let manufacturer: Vec<(u16, Vec<u8>)> = device
@@ -315,7 +342,7 @@ mod native {
             .into_iter()
             .collect();
         let advertisement = AdvertisementData {
-            local_name: name.clone().or(alias),
+            local_name: name.clone(),
             manufacturer_data: manufacturer_data_to_bytes(&manufacturer),
             service_uuids: uuids
                 .iter()
@@ -368,8 +395,8 @@ mod native {
 
     #[derive(Default)]
     struct DeviceGatt {
-        characteristics: HashMap<Uuid, RemoteCharacteristic>,
-        descriptors: HashMap<(Uuid, Uuid), RemoteDescriptor>,
+        characteristics: HashMap<CharacteristicKey, RemoteCharacteristic>,
+        descriptors: HashMap<DescriptorKey, RemoteDescriptor>,
     }
 
     pub(super) struct LinuxCentral {
@@ -379,7 +406,8 @@ mod native {
         events_tx: broadcast::Sender<ConnectionEvent>,
         events_task: Mutex<Option<JoinHandle<()>>>,
         scan: Mutex<Option<ScanRun>>,
-        subscriptions: Mutex<HashMap<(String, Uuid), Subscription>>,
+        scan_error: Arc<Mutex<Option<BluetoothError>>>,
+        subscriptions: Subscriptions,
         gatt: Mutex<HashMap<String, DeviceGatt>>,
     }
 
@@ -394,7 +422,8 @@ mod native {
                 events_tx,
                 events_task: Mutex::new(None),
                 scan: Mutex::new(None),
-                subscriptions: Mutex::new(HashMap::new()),
+                scan_error: Arc::new(Mutex::new(None)),
+                subscriptions: Arc::default(),
                 gatt: Mutex::new(HashMap::new()),
             }
         }
@@ -418,6 +447,17 @@ mod native {
                 .map_err(|_| BluetoothError::new(ErrorKind::InvalidIdentifiers))
         }
 
+        fn forget(&self, id: &DeviceId) {
+            Self::lock_map(&self.gatt).remove(id.as_str());
+            Self::lock_map(&self.subscriptions).retain(|(device, _, _), subscription| {
+                let keep = device != id.as_str();
+                if !keep {
+                    subscription.task.abort();
+                }
+                keep
+            });
+        }
+
         async fn remote_characteristic(
             &self,
             id: &DeviceId,
@@ -425,7 +465,12 @@ mod native {
         ) -> Result<RemoteCharacteristic, BluetoothError> {
             if let Some(found) = Self::lock_map(&self.gatt)
                 .get(id.as_str())
-                .and_then(|gatt| gatt.characteristics.get(&characteristic.uuid))
+                .and_then(|gatt| {
+                    gatt.characteristics.get(&(
+                        characteristic.service_uuid.clone(),
+                        characteristic.uuid.clone(),
+                    ))
+                })
             {
                 return Ok(found.clone());
             }
@@ -433,7 +478,10 @@ mod native {
             let discovered = walk_services(&device, ErrorKind::Backend).await?;
             let found = discovered
                 .characteristics
-                .get(&characteristic.uuid)
+                .get(&(
+                    characteristic.service_uuid.clone(),
+                    characteristic.uuid.clone(),
+                ))
                 .cloned()
                 .ok_or_else(|| BluetoothError::new(ErrorKind::CharacteristicNotFound))?;
             Self::lock_map(&self.gatt).insert(
@@ -455,6 +503,7 @@ mod native {
                 .get(id.as_str())
                 .and_then(|gatt| {
                     gatt.descriptors.get(&(
+                        descriptor.service_uuid.clone(),
                         descriptor.characteristic_uuid.clone(),
                         descriptor.uuid.clone(),
                     ))
@@ -467,6 +516,7 @@ mod native {
             let found = discovered
                 .descriptors
                 .get(&(
+                    descriptor.service_uuid.clone(),
                     descriptor.characteristic_uuid.clone(),
                     descriptor.uuid.clone(),
                 ))
@@ -524,7 +574,10 @@ mod native {
             filter: ScanFilter,
         ) -> BackendFuture<'_, Result<broadcast::Receiver<ScanResult>, BluetoothError>> {
             Box::pin(raced(async move {
-                if Self::lock_map(&self.scan).is_some() {
+                if Self::lock_map(&self.scan)
+                    .as_ref()
+                    .is_some_and(|run| !run.task.is_finished())
+                {
                     return Err(BluetoothError::new(ErrorKind::InProgress));
                 }
                 let adapter = self.adapter().await?;
@@ -546,11 +599,36 @@ mod native {
                     adapter.discover_devices_with_changes().await,
                     ErrorKind::ScanStartFailed,
                 )?;
+                Self::lock_map(&self.scan_error).take();
+                let failure = Arc::clone(&self.scan_error);
                 let (results, receiver) = broadcast::channel(CHANNEL_CAPACITY);
                 let scan_adapter = adapter.clone();
                 let task = tokio::spawn(async move {
                     let mut discovery = Box::pin(discovery);
-                    while let Some(event) = discovery.next().await {
+                    let mut adapter_events = match scan_adapter.events().await {
+                        Ok(events) => events.boxed(),
+                        Err(_) => futures::stream::pending().boxed(),
+                    };
+                    loop {
+                        let event = tokio::select! {
+                            event = discovery.next() => event,
+                            Some(event) = adapter_events.next() => {
+                                if matches!(
+                                    event,
+                                    AdapterEvent::PropertyChanged(AdapterProperty::Powered(false))
+                                ) {
+                                    *Self::lock_map(&failure) =
+                                        Some(BluetoothError::new(ErrorKind::PoweredOff));
+                                    break;
+                                }
+                                continue;
+                            }
+                        };
+                        let Some(event) = event else {
+                            *Self::lock_map(&failure) =
+                                Some(BluetoothError::new(ErrorKind::ScanStartFailed));
+                            break;
+                        };
                         if results.receiver_count() == 0 {
                             break;
                         }
@@ -581,6 +659,10 @@ mod native {
             Box::pin(ready(Ok(())))
         }
 
+        fn take_scan_error(&self) -> Option<BluetoothError> {
+            Self::lock_map(&self.scan_error).take()
+        }
+
         fn system_devices(
             &self,
             service_uuids: &[Uuid],
@@ -597,10 +679,12 @@ mod native {
                     let Ok(device) = adapter.device(address) else {
                         continue;
                     };
-                    let name = bluez(device.name().await, ErrorKind::Backend)?;
+                    if !device.is_connected().await.unwrap_or(false) {
+                        continue;
+                    }
+                    let name = device.name().await.ok().flatten();
                     if !wanted.is_empty() {
-                        let advertised =
-                            bluez(device.uuids().await, ErrorKind::Backend)?.unwrap_or_default();
+                        let advertised = device.uuids().await.ok().flatten().unwrap_or_default();
                         if !advertised.iter().any(|uuid| wanted.contains(uuid)) {
                             continue;
                         }
@@ -618,7 +702,8 @@ mod native {
             let id = id.clone();
             Box::pin(raced(async move {
                 let device = self.device_for(&id).await?;
-                bluez(device.connect().await, ErrorKind::ConnectFailed).map(|_| ())
+                self.forget(&id);
+                bluez(device.connect().await, ErrorKind::ConnectFailed)
             }))
         }
 
@@ -626,11 +711,14 @@ mod native {
             let id = id.clone();
             Box::pin(raced(async move {
                 let device = self.device_for(&id).await?;
-                match bluez(device.is_connected().await, ErrorKind::Backend) {
-                    Ok(false) => Ok(()),
-                    Ok(true) => bluez(device.disconnect().await, ErrorKind::Backend).map(|_| ()),
+                self.forget(&id);
+                match bluez(device.disconnect().await, ErrorKind::Backend) {
+                    Ok(()) => Ok(()),
                     Err(error) if error.kind() == ErrorKind::DeviceNotFound => Ok(()),
-                    Err(error) => Err(error),
+                    Err(error) => match device.is_connected().await {
+                        Ok(false) => Ok(()),
+                        _ => Err(error),
+                    },
                 }
             }))
         }
@@ -649,6 +737,9 @@ mod native {
                 let device = self.device_for(&id).await?;
                 match bluez(device.rssi().await, ErrorKind::Backend)? {
                     Some(rssi) => Ok(clamp_dbm(rssi)),
+                    None if bluez(device.is_connected().await, ErrorKind::Backend)? => {
+                        Err(BluetoothError::new(ErrorKind::Unsupported))
+                    }
                     None => Err(BluetoothError::new(ErrorKind::Disconnected)),
                 }
             }))
@@ -745,12 +836,17 @@ mod native {
         {
             let (id, characteristic) = (id.clone(), characteristic.clone());
             Box::pin(raced(async move {
-                let key = (id.as_str().to_owned(), characteristic.uuid.clone());
+                let key = (
+                    id.as_str().to_owned(),
+                    characteristic.service_uuid.clone(),
+                    characteristic.uuid.clone(),
+                );
                 if let Some(subscription) = Self::lock_map(&self.subscriptions).get(&key)
                     && !subscription.task.is_finished()
                 {
                     return Ok(subscription.values.subscribe());
                 }
+                let device = self.device_for(&id).await?;
                 let remote = self.remote_characteristic(&id, &characteristic).await?;
                 let changes = bluez(
                     remote.notify().await,
@@ -759,9 +855,31 @@ mod native {
                 let (values, receiver) = broadcast::channel(CHANNEL_CAPACITY);
                 let notified = characteristic.clone();
                 let sender = values.clone();
+                let subscriptions = Arc::clone(&self.subscriptions);
+                let finished = key.clone();
+                let mut live = Self::lock_map(&self.subscriptions);
                 let task = tokio::spawn(async move {
                     let mut changes = Box::pin(changes);
-                    while let Some(value) = changes.next().await {
+                    let mut link = match device.events().await {
+                        Ok(events) => events.boxed(),
+                        Err(_) => futures::stream::pending().boxed(),
+                    };
+                    loop {
+                        let value = tokio::select! {
+                            value = changes.next() => value,
+                            Some(event) = link.next() => {
+                                if matches!(
+                                    event,
+                                    DeviceEvent::PropertyChanged(DeviceProperty::Connected(false))
+                                ) {
+                                    break;
+                                }
+                                continue;
+                            }
+                        };
+                        let Some(value) = value else {
+                            break;
+                        };
                         if sender.receiver_count() == 0 {
                             break;
                         }
@@ -770,8 +888,16 @@ mod native {
                             value,
                         });
                     }
+                    let mut live = Self::lock_map(&subscriptions);
+                    if live
+                        .get(&finished)
+                        .is_some_and(|subscription| subscription.values.same_channel(&sender))
+                    {
+                        live.remove(&finished);
+                    }
                 });
-                Self::lock_map(&self.subscriptions).insert(key, Subscription { values, task });
+                live.insert(key, Subscription { values, task });
+                drop(live);
                 Ok(receiver)
             }))
         }
@@ -781,7 +907,11 @@ mod native {
             id: &DeviceId,
             characteristic: &Characteristic,
         ) -> BackendFuture<'_, Result<(), BluetoothError>> {
-            let key = (id.as_str().to_owned(), characteristic.uuid.clone());
+            let key = (
+                id.as_str().to_owned(),
+                characteristic.service_uuid.clone(),
+                characteristic.uuid.clone(),
+            );
             if let Some(subscription) = Self::lock_map(&self.subscriptions).remove(&key) {
                 subscription.task.abort();
             }
@@ -957,14 +1087,9 @@ mod native {
                             let value = map
                                 .entry((service_uuid.clone(), characteristic_uuid.clone()))
                                 .or_default();
-                            let offset = request.offset as usize;
-                            if offset > value.len() {
+                            if !write_at(value, request.offset as usize, &data) {
                                 return Err(ReqError::InvalidOffset);
                             }
-                            if offset + data.len() > value.len() {
-                                value.resize(offset + data.len(), 0);
-                            }
-                            value[offset..offset + data.len()].copy_from_slice(&data);
                             Ok(())
                         })
                     },
@@ -1005,11 +1130,37 @@ mod native {
                 ..CharacteristicNotify::default()
             });
 
+        let mut descriptors = Vec::new();
+        for descriptor in &characteristic.descriptors {
+            if is_automatic_descriptor(descriptor.uuid.as_str()) {
+                continue;
+            }
+            let value = descriptor.value.clone().unwrap_or_default();
+            descriptors.push(LocalDescriptor {
+                uuid: to_bluer_uuid(&descriptor.uuid)?,
+                read: Some(DescriptorRead {
+                    read: true,
+                    fun: Box::new(move |request| {
+                        let value = value.clone();
+                        Box::pin(async move {
+                            value
+                                .get(usize::from(request.offset)..)
+                                .map(<[u8]>::to_vec)
+                                .ok_or(ReqError::InvalidOffset)
+                        })
+                    }),
+                    ..DescriptorRead::default()
+                }),
+                ..LocalDescriptor::default()
+            });
+        }
+
         Ok(LocalCharacteristic {
             uuid: to_bluer_uuid(&characteristic_uuid)?,
             read,
             write,
             notify,
+            descriptors,
             ..LocalCharacteristic::default()
         })
     }
@@ -1055,6 +1206,9 @@ mod native {
             Box::pin(raced(async move {
                 if Self::lock_map(&self.served).contains_key(&service.uuid) {
                     return Err(BluetoothError::new(ErrorKind::ServerFailed));
+                }
+                if !service.included_services.is_empty() {
+                    return Err(BluetoothError::new(ErrorKind::Unsupported));
                 }
                 let adapter = self.adapter().await?;
                 let mut characteristics = Vec::new();
@@ -1177,7 +1331,16 @@ mod native {
         }
 
         fn is_advertising(&self) -> BackendFuture<'_, Result<bool, BluetoothError>> {
-            Box::pin(ready(Ok(Self::lock_map(&self.advertising).is_some())))
+            Box::pin(raced(async move {
+                if Self::lock_map(&self.advertising).is_none() {
+                    return Ok(false);
+                }
+                let adapter = self.adapter().await?;
+                if !adapter.is_powered().await.unwrap_or(false) {
+                    drop(Self::lock_map(&self.advertising).take());
+                }
+                Ok(Self::lock_map(&self.advertising).is_some())
+            }))
         }
 
         fn set_characteristic_value(
@@ -1254,6 +1417,27 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_bluez_service_is_told_apart_from_a_failing_one() {
+        for missing in [
+            "org.freedesktop.DBus.Error.ServiceUnknown",
+            "org.freedesktop.DBus.Error.NameHasNoOwner",
+            "org.freedesktop.DBus.Error.Spawn.ChildExited",
+            "org.freedesktop.systemd1.NoSuchUnit",
+            "org.freedesktop.systemd1.UnitMasked",
+        ] {
+            assert!(dbus_error_means_no_bluez(missing), "{missing}");
+        }
+        for failing in [
+            "org.freedesktop.DBus.Error.NoReply",
+            "org.freedesktop.DBus.Error.AccessDenied",
+            "org.bluez.Error.Failed",
+            "",
+        ] {
+            assert!(!dbus_error_means_no_bluez(failing), "{failing}");
+        }
+    }
 
     #[test]
     fn powered_maps_to_adapter_state() {

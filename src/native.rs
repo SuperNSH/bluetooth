@@ -1,6 +1,5 @@
 use std::{
     collections::{HashMap, VecDeque},
-    future::Future,
     pin::pin,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
@@ -10,17 +9,18 @@ use std::{
 };
 
 use nsh_core::prelude::*;
-use nsh_permissions::{Permission, Permissions, PermissionsError, Status, status_wire_name};
-use tokio::{
-    sync::{Notify, broadcast, oneshot},
-    task::JoinHandle,
-};
+#[cfg(not(target_os = "android"))]
+use nsh_permissions::Permission;
+use nsh_permissions::{Permissions, PermissionsError, Status, status_wire_name};
+use tokio::sync::{Notify, broadcast, oneshot};
 
+#[cfg(target_os = "android")]
+use crate::android_permissions::{self, system as android};
 use crate::{
     AdapterState, AdvertiseOptions, AdvertisementData, BluetoothError, Central, Characteristic,
-    CharacteristicProperties, ConnectOptions, ConnectionEvent, Descriptor, DeviceId, ErrorKind,
-    GattRequest, GattRequestKind, ScanFilter, ScanResult, Server, Service, Uuid, ValueNotification,
-    WriteType,
+    CharacteristicProperties, ConnectOptions, ConnectionEvent, Descriptor, DeviceFilter, DeviceId,
+    DeviceInfo, ErrorKind, GattRequest, GattRequestKind, RequestDeviceOptions, ScanFilter,
+    ScanResult, Server, Service, Uuid, ValueNotification, WriteType,
 };
 
 #[derive(JsObject, Clone, Debug, Default)]
@@ -33,6 +33,19 @@ pub struct NativeConnectOptions {
 pub struct NativeScanFilter {
     pub service_uuids: Vec<String>,
     pub device_ids: Vec<String>,
+}
+
+#[derive(JsObject, Clone, Debug, Default)]
+pub struct NativeDeviceFilter {
+    pub service_uuids: Vec<String>,
+    pub name: Option<String>,
+    pub name_prefix: Option<String>,
+}
+
+#[derive(JsObject, Clone, Debug, Default)]
+pub struct NativeRequestDeviceOptions {
+    pub filters: Vec<NativeDeviceFilter>,
+    pub optional_services: Vec<String>,
 }
 
 #[derive(JsObject, Clone, Debug, Default)]
@@ -62,6 +75,7 @@ pub struct NativeDescriptor {
     pub uuid: String,
     pub characteristic_uuid: String,
     pub service_uuid: String,
+    pub value: Option<Vec<u8>>,
 }
 
 #[derive(JsObject, Clone, Debug)]
@@ -121,6 +135,8 @@ pub struct NativeBluetoothEvent {
     pub notification: Option<NativeNotification>,
     #[prop(skip_none)]
     pub request: Option<NativeGattRequest>,
+    #[prop(skip_none)]
+    pub error_code: Option<String>,
 }
 
 type CentralFactory = Arc<dyn Fn() -> Central + Send + Sync>;
@@ -184,10 +200,11 @@ impl Events {
 
 struct ScanPump {
     stop: oneshot::Sender<()>,
-    handle: JoinHandle<()>,
+    handle: Task,
 }
 
 struct Inner {
+    #[cfg_attr(target_os = "android", allow(dead_code))]
     permissions: Permissions,
     central_factory: CentralFactory,
     server_factory: ServerFactory,
@@ -200,10 +217,11 @@ struct Inner {
     server_gate: tokio::sync::Mutex<()>,
     events_gate: tokio::sync::Mutex<()>,
     events_started: AtomicBool,
-    pumps: Mutex<Vec<JoinHandle<()>>>,
+    pumps: Mutex<Vec<Task>>,
     scan: Mutex<Option<ScanPump>>,
-    subscriptions: Mutex<HashMap<String, JoinHandle<()>>>,
-    server_pump: Mutex<Option<JoinHandle<()>>>,
+    subscriptions: Mutex<HashMap<String, Task>>,
+    server_pump: Mutex<Option<Task>>,
+    cancels: Mutex<HashMap<String, u64>>,
 }
 
 impl Inner {
@@ -229,6 +247,7 @@ impl Inner {
             scan: Mutex::new(None),
             subscriptions: Mutex::new(HashMap::new()),
             server_pump: Mutex::new(None),
+            cancels: Mutex::new(HashMap::new()),
         }
     }
 
@@ -268,6 +287,14 @@ impl Inner {
         if self.permission_ready.load(Ordering::SeqCst) {
             return Ok(());
         }
+        #[cfg(target_os = "android")]
+        let status = {
+            let sdk = android::sdk();
+            android::request(android_permissions::bluetooth_permissions(sdk))
+                .await
+                .map_err(into_js)?
+        };
+        #[cfg(not(target_os = "android"))]
         let status = self
             .permissions
             .request(Permission::Bluetooth)
@@ -275,6 +302,87 @@ impl Inner {
             .map_err(permission_error)?;
         require_granted(status).map_err(into_js)?;
         self.permission_ready.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn ensure_scan_permission(&self) -> Result<(), JsError> {
+        #[cfg(target_os = "android")]
+        {
+            let needed = android_permissions::scan_permissions(android::sdk());
+            let status = android::request(needed).await.map_err(into_js)?;
+            require_granted(status).map_err(into_js)?;
+        }
+        Ok(())
+    }
+
+    async fn permission(&self, ask: bool) -> Result<Status, JsError> {
+        if !cfg!(any(target_vendor = "apple", target_os = "android")) {
+            return Ok(Status::Granted);
+        }
+        #[cfg(target_os = "android")]
+        {
+            let sdk = android::sdk();
+            let mut needed = android_permissions::bluetooth_permissions(sdk).to_vec();
+            needed.extend_from_slice(android_permissions::scan_permissions(sdk));
+            let status = if ask {
+                android::request(&needed).await
+            } else {
+                android::status(&needed)
+            };
+            status.map_err(into_js)
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let status = if ask {
+                self.permissions.request(Permission::Bluetooth).await
+            } else {
+                self.permissions.check(Permission::Bluetooth).await
+            };
+            status.map_err(permission_error)
+        }
+    }
+
+    fn cancel_generation(&self, id: &str) -> u64 {
+        self.cancels
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    async fn connect(&self, id: &str, options: NativeConnectOptions) -> Result<(), JsError> {
+        let generation = self.cancel_generation(id);
+        let central = self.central().await?;
+        if self.cancel_generation(id) != generation {
+            return Err(into_js(BluetoothError::new(ErrorKind::Cancelled)));
+        }
+        let max_attempts = u8::try_from(options.max_attempts.unwrap_or(1))
+            .unwrap_or(u8::MAX)
+            .max(1);
+        central
+            .device(&DeviceId::new(id))
+            .connect(ConnectOptions {
+                timeout: options.timeout_ms.map(Duration::from_millis),
+                max_attempts,
+            })
+            .await
+            .map_err(into_js)
+    }
+
+    fn cancel_connect(&self, id: &str) -> Result<(), JsError> {
+        *self
+            .cancels
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(id.to_owned())
+            .or_default() += 1;
+        if let Some(central) = self.cached_central() {
+            central
+                .device(&DeviceId::new(id))
+                .cancel_connect()
+                .map_err(into_js)?;
+        }
         Ok(())
     }
 
@@ -345,6 +453,7 @@ impl Inner {
             *slot = None;
         }
         let central = self.central().await?;
+        self.ensure_scan_permission().await?;
         let mut stream = central.scan(filter).await.map_err(into_js)?;
         let (stop, mut stopped) = oneshot::channel();
         let events = self.events.clone();
@@ -362,7 +471,10 @@ impl Inner {
                             events.push(NativeBluetoothEvent::scan_result(scan_id, result));
                         }
                         None => {
-                            events.push(NativeBluetoothEvent::scan_ended(scan_id));
+                            events.push(match stream.error() {
+                                Some(error) => NativeBluetoothEvent::scan_failed(scan_id, error),
+                                None => NativeBluetoothEvent::scan_ended(scan_id),
+                            });
                             return;
                         }
                     },
@@ -562,13 +674,7 @@ impl NativeBluetooth {
             .system_devices(&uuids)
             .await
             .map_err(into_js)?;
-        Ok(devices
-            .into_iter()
-            .map(|device| NativeDeviceInfo {
-                id: device.id.as_str().to_owned(),
-                name: device.name,
-            })
-            .collect())
+        Ok(devices.into_iter().map(native_device_info).collect())
     }
 
     pub async fn start_scan(
@@ -587,36 +693,33 @@ impl NativeBluetooth {
         inner.stop_scan().await
     }
 
+    pub async fn request_device(
+        this: Instance<Self>,
+        options: Option<NativeRequestDeviceOptions>,
+    ) -> Result<NativeDeviceInfo, JsError> {
+        let inner = this.with(|native| native.inner.clone());
+        let options = to_request_options(options.unwrap_or_default())?;
+        inner
+            .central()
+            .await?
+            .request_device(options)
+            .await
+            .map(native_device_info)
+            .map_err(into_js)
+    }
+
     pub async fn connect(
         this: Instance<Self>,
         id: String,
         options: Option<NativeConnectOptions>,
     ) -> Result<(), JsError> {
         let inner = this.with(|native| native.inner.clone());
-        let central = inner.central().await?;
-        let options = options.unwrap_or_default();
-        let max_attempts = u8::try_from(options.max_attempts.unwrap_or(1))
-            .unwrap_or(u8::MAX)
-            .max(1);
-        central
-            .device(&DeviceId::new(id))
-            .connect(ConnectOptions {
-                timeout: options.timeout_ms.map(Duration::from_millis),
-                max_attempts,
-            })
-            .await
-            .map_err(into_js)
+        inner.connect(&id, options.unwrap_or_default()).await
     }
 
     pub async fn cancel_connect(this: Instance<Self>, id: String) -> Result<(), JsError> {
         let inner = this.with(|native| native.inner.clone());
-        if let Some(central) = inner.cached_central() {
-            central
-                .device(&DeviceId::new(id))
-                .cancel_connect()
-                .map_err(into_js)?;
-        }
-        Ok(())
+        inner.cancel_connect(&id)
     }
 
     pub async fn disconnect(this: Instance<Self>, id: String) -> Result<(), JsError> {
@@ -817,7 +920,7 @@ impl NativeBluetooth {
 
     pub async fn is_advertising(this: Instance<Self>) -> Result<bool, JsError> {
         let inner = this.with(|native| native.inner.clone());
-        Ok(inner.server().await?.is_advertising())
+        Ok(inner.server().await?.is_advertising().await)
     }
 
     pub async fn set_characteristic_value(
@@ -875,21 +978,13 @@ impl NativeBluetooth {
     }
 
     pub async fn check_permission(this: Instance<Self>) -> Result<String, JsError> {
-        let permissions = this.with(|native| native.inner.permissions.clone());
-        let status = permissions
-            .check(Permission::Bluetooth)
-            .await
-            .map_err(permission_error)?;
-        Ok(status_wire_name(status).to_owned())
+        let inner = this.with(|native| native.inner.clone());
+        Ok(status_wire_name(inner.permission(false).await?).to_owned())
     }
 
     pub async fn request_permission(this: Instance<Self>) -> Result<String, JsError> {
-        let permissions = this.with(|native| native.inner.permissions.clone());
-        let status = permissions
-            .request(Permission::Bluetooth)
-            .await
-            .map_err(permission_error)?;
-        Ok(status_wire_name(status).to_owned())
+        let inner = this.with(|native| native.inner.clone());
+        Ok(status_wire_name(inner.permission(true).await?).to_owned())
     }
 }
 
@@ -911,13 +1006,96 @@ impl NativeBluetooth {
     }
 }
 
-fn spawn_task<F>(future: F) -> Result<JoinHandle<()>, BluetoothError>
+#[cfg(not(target_family = "wasm"))]
+type Task = tokio::task::JoinHandle<()>;
+
+#[cfg(not(target_family = "wasm"))]
+fn spawn_task<F>(future: F) -> Result<Task, BluetoothError>
 where
     F: Future<Output = ()> + Send + 'static,
 {
     tokio::runtime::Handle::try_current()
         .map(|handle| handle.spawn(future))
         .map_err(|_| BluetoothError::new(ErrorKind::Backend))
+}
+
+#[cfg(target_family = "wasm")]
+use web_task::{Task, spawn_task};
+
+#[cfg(target_family = "wasm")]
+mod web_task {
+    use std::{
+        future::{Future, pending},
+        pin::Pin,
+        sync::{
+            Arc, Mutex, PoisonError,
+            atomic::{AtomicBool, Ordering},
+        },
+        task::{Context, Poll},
+    };
+
+    use tokio::sync::oneshot;
+
+    use crate::BluetoothError;
+
+    pub(super) struct Task {
+        abort: Mutex<Option<oneshot::Sender<()>>>,
+        finished: Arc<AtomicBool>,
+        done: oneshot::Receiver<()>,
+    }
+
+    impl Task {
+        pub(super) fn abort(&self) {
+            let abort = self
+                .abort
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(abort) = abort {
+                let _ = abort.send(());
+            }
+        }
+
+        pub(super) fn is_finished(&self) -> bool {
+            self.finished.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Future for Task {
+        type Output = Result<(), oneshot::error::RecvError>;
+
+        fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+            Pin::new(&mut self.done).poll(context)
+        }
+    }
+
+    pub(super) fn spawn_task<F>(future: F) -> Result<Task, BluetoothError>
+    where
+        F: Future<Output = ()> + 'static,
+    {
+        let (abort, aborted) = oneshot::channel::<()>();
+        let (finish, done) = oneshot::channel();
+        let finished = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&finished);
+        wasm_bindgen_futures::spawn_local(async move {
+            tokio::select! {
+                biased;
+                () = async {
+                    if aborted.await.is_err() {
+                        pending::<()>().await;
+                    }
+                } => {}
+                () = future => {}
+            }
+            flag.store(true, Ordering::SeqCst);
+            let _ = finish.send(());
+        });
+        Ok(Task {
+            abort: Mutex::new(Some(abort)),
+            finished,
+            done,
+        })
+    }
 }
 
 async fn adapter_pump(mut receiver: broadcast::Receiver<AdapterState>, events: Arc<Events>) {
@@ -941,9 +1119,45 @@ async fn connection_pump(mut receiver: broadcast::Receiver<ConnectionEvent>, eve
 }
 
 fn into_js(error: BluetoothError) -> JsError {
-    JsError::Error(error.to_string()).with_code(error.code())
+    let coded = JsError::Error(error.to_string()).with_code(error.code());
+    match error.status() {
+        Some(status) => coded.with("status", status),
+        None => coded,
+    }
 }
 
+fn native_device_info(device: DeviceInfo) -> NativeDeviceInfo {
+    NativeDeviceInfo {
+        id: device.id.as_str().to_owned(),
+        name: device.name,
+    }
+}
+
+fn to_request_options(
+    options: NativeRequestDeviceOptions,
+) -> Result<RequestDeviceOptions, JsError> {
+    let uuids = |list: &[String]| {
+        list.iter()
+            .map(|uuid| parse_uuid(uuid))
+            .collect::<Result<Vec<_>, _>>()
+    };
+    Ok(RequestDeviceOptions {
+        optional_services: uuids(&options.optional_services)?,
+        filters: options
+            .filters
+            .into_iter()
+            .map(|filter| {
+                Ok(DeviceFilter {
+                    service_uuids: uuids(&filter.service_uuids)?,
+                    name: filter.name,
+                    name_prefix: filter.name_prefix,
+                })
+            })
+            .collect::<Result<Vec<_>, JsError>>()?,
+    })
+}
+
+#[cfg_attr(target_os = "android", allow(dead_code))]
 fn permission_error(error: PermissionsError) -> JsError {
     let kind = match error.kind() {
         nsh_permissions::ErrorKind::UnsupportedPlatform => ErrorKind::Unsupported,
@@ -1026,6 +1240,7 @@ fn native_descriptor(descriptor: Descriptor) -> NativeDescriptor {
         uuid: descriptor.uuid.as_str().to_owned(),
         characteristic_uuid: descriptor.characteristic_uuid.as_str().to_owned(),
         service_uuid: descriptor.service_uuid.as_str().to_owned(),
+        value: descriptor.value,
     }
 }
 
@@ -1065,6 +1280,7 @@ fn to_descriptor(descriptor: NativeDescriptor) -> Result<Descriptor, JsError> {
         uuid: parse_uuid(&descriptor.uuid)?,
         characteristic_uuid: parse_uuid(&descriptor.characteristic_uuid)?,
         service_uuid: parse_uuid(&descriptor.service_uuid)?,
+        value: descriptor.value,
     })
 }
 
@@ -1151,6 +1367,13 @@ impl NativeBluetoothEvent {
         }
     }
 
+    fn scan_failed(scan_id: u64, error: &BluetoothError) -> Self {
+        Self {
+            error_code: Some(error.code().to_owned()),
+            ..Self::scan_ended(scan_id)
+        }
+    }
+
     fn connection(event: ConnectionEvent) -> Self {
         let (kind, id) = match event {
             ConnectionEvent::Connected(id) => ("connected", id),
@@ -1194,6 +1417,7 @@ impl NativeBluetoothEvent {
             connected: None,
             notification: None,
             request: None,
+            error_code: None,
         }
     }
 }
@@ -1202,7 +1426,7 @@ impl NativeBluetoothEvent {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use nsh_permissions::FakeBackend;
+    use nsh_permissions::{FakeBackend, Permission};
 
     use super::*;
     use crate::{
@@ -1233,6 +1457,7 @@ mod tests {
                 uuid: Uuid::parse("2902").unwrap(),
                 characteristic_uuid: Uuid::parse("2A37").unwrap(),
                 service_uuid: Uuid::parse("180D").unwrap(),
+                value: None,
             }],
             value: Some(vec![6]),
         }
@@ -1637,6 +1862,75 @@ mod tests {
                 .is_empty()
         );
         inner.stop_events().await;
+    }
+
+    fn inner_with(permissions: Permissions, fake: Arc<BluetoothFake>) -> Inner {
+        Inner::new(
+            permissions,
+            Arc::new(move || Central::new(fake.clone())),
+            Arc::new(|| Err(BluetoothError::new(ErrorKind::Unsupported))),
+        )
+    }
+
+    #[tokio::test]
+    async fn an_os_without_bluetooth_permission_reports_granted() {
+        let permissions = FakeBackend::new();
+        permissions.set_request_answer(Permission::Bluetooth, Ok(Status::PermanentlyDenied));
+        let inner = inner_with(
+            Permissions::with_backend(Arc::new(permissions)),
+            BluetoothFake::new(),
+        );
+        let status = inner.permission(true).await.unwrap();
+        if cfg!(any(target_vendor = "apple", target_os = "android")) {
+            assert_eq!(status, Status::PermanentlyDenied);
+        } else {
+            assert_eq!(status, Status::Granted);
+            assert_eq!(inner.permission(false).await.unwrap(), Status::Granted);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancel_that_arrives_before_the_radio_still_cancels() {
+        let fake = BluetoothFake::new();
+        fake.add_scanned_device(scan_result("watch"));
+        let inner = inner_with(fake_permissions(), fake.clone());
+        inner.central().await.unwrap();
+        let generation = inner.cancel_generation("watch");
+        inner.cancel_connect("watch").unwrap();
+        assert_ne!(inner.cancel_generation("watch"), generation);
+        inner
+            .connect("watch", NativeConnectOptions::default())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_scan_ends_with_its_code() {
+        let fake = BluetoothFake::new();
+        let inner = inner_with(fake_permissions(), fake.clone());
+        inner.start_scan(3, ScanFilter::default()).await.unwrap();
+        fake.fail_scan(BluetoothError::new(ErrorKind::ScanStartFailed));
+        let ended = tokio::time::timeout(Duration::from_secs(1), inner.events.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ended.kind, "scanEnded");
+        assert_eq!(
+            ended.error_code.as_deref(),
+            Some("ERR_BLUETOOTH_SCAN_START_FAILED")
+        );
+    }
+
+    #[test]
+    fn a_platform_status_reaches_the_js_error() {
+        let error = into_js(BluetoothError::new(ErrorKind::ConnectFailed).with_status(133));
+        let JsError::Fields(fields) = error else {
+            panic!("no properties on the error")
+        };
+        assert_eq!(
+            fields.field("status").and_then(|status| status.as_i64()),
+            Some(133)
+        );
     }
 
     #[test]

@@ -9,6 +9,7 @@ import type {
   DeviceId,
   DeviceInfo,
   GattRequest,
+  RequestDeviceOptions,
   ScanFilter,
   ScanResult,
   Service,
@@ -25,6 +26,8 @@ export interface CentralBackend {
   systemDevices(uuids: Uuid[]): Promise<DeviceInfo[]>;
   connect(id: DeviceId): Promise<void>;
   disconnect(id: DeviceId): Promise<void>;
+  cancelConnect?(id: DeviceId): Promise<void>;
+  requestDevice?(options: RequestDeviceOptions): Promise<DeviceInfo>;
   isConnected(id: DeviceId): Promise<boolean>;
   readRssi(id: DeviceId): Promise<number>;
   requestMtu(id: DeviceId, mtu: number): Promise<number>;
@@ -70,6 +73,8 @@ export const unsupportedBackend: CentralBackend & ServerBackend = {
   systemDevices: unsupported,
   connect: unsupported,
   disconnect: unsupported,
+  cancelConnect: unsupported,
+  requestDevice: unsupported,
   isConnected: unsupported,
   readRssi: unsupported,
   requestMtu: unsupported,

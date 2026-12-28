@@ -11,9 +11,13 @@ use tokio::sync::{broadcast, oneshot};
 
 use crate::backend::{
     AdapterState, CentralBackend, Characteristic, ConnectionEvent, Descriptor, DeviceId,
-    DeviceInfo, ScanFilter, ScanResult, Service, Uuid, ValueNotification,
+    DeviceInfo, RequestDeviceOptions, ScanFilter, ScanResult, Service, Uuid, ValueNotification,
 };
+use crate::clock;
 use crate::error::{BluetoothError, ErrorKind};
+use crate::gatt_value::CCCD;
+
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConnectOptions {
@@ -44,6 +48,7 @@ struct CentralShared {
     scan: Mutex<ScanGate>,
     devices: Mutex<HashMap<DeviceId, Arc<DeviceState>>>,
     connects: Mutex<CancelMap>,
+    events: Mutex<Option<broadcast::Receiver<ConnectionEvent>>>,
     next_id: AtomicU64,
 }
 
@@ -66,10 +71,79 @@ impl CentralShared {
             gate.owed_stops = gate.owed_stops.saturating_add(1);
         }
     }
+
+    fn device_states(&self) -> MutexGuard<'_, HashMap<DeviceId, Arc<DeviceState>>> {
+        self.devices.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn connect_slots(&self) -> MutexGuard<'_, CancelMap> {
+        self.connects.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    async fn watch_disconnects(&self) {
+        let watching = self
+            .events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some();
+        if watching {
+            return;
+        }
+        if let Ok(receiver) = self.backend.connection_events().await {
+            self.events
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_or_insert(receiver);
+        }
+    }
+
+    fn apply_disconnects(&self) {
+        let mut events = self.events.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(receiver) = events.as_mut() else {
+            return;
+        };
+        loop {
+            match receiver.try_recv() {
+                Ok(ConnectionEvent::Disconnected(id)) => {
+                    if let Some(state) = self.device_states().get(&id) {
+                        state.forget();
+                    }
+                }
+                Ok(ConnectionEvent::Connected(_)) => {}
+                Err(broadcast::error::TryRecvError::Lagged(_)) => {
+                    for state in self.device_states().values() {
+                        state.forget();
+                    }
+                }
+                Err(_) => return,
+            }
+        }
+    }
 }
 
+#[derive(Default)]
+struct Discovery {
+    epoch: u64,
+    services: Option<Arc<Vec<Service>>>,
+}
+
+#[derive(Default)]
 struct DeviceState {
-    services: std::sync::OnceLock<Vec<Service>>,
+    discovery: Mutex<Discovery>,
+}
+
+impl DeviceState {
+    fn discovery(&self) -> MutexGuard<'_, Discovery> {
+        self.discovery
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn forget(&self) {
+        let mut discovery = self.discovery();
+        discovery.epoch += 1;
+        discovery.services = None;
+    }
 }
 
 #[derive(Clone)]
@@ -85,6 +159,7 @@ impl Central {
                 scan: Mutex::new(ScanGate::default()),
                 devices: Mutex::new(HashMap::new()),
                 connects: Mutex::new(HashMap::new()),
+                events: Mutex::new(None),
                 next_id: AtomicU64::new(0),
             }),
         }
@@ -138,6 +213,7 @@ impl Central {
                     receiver,
                     generation,
                     done: false,
+                    error: None,
                 })
             }
             Err(error) => {
@@ -155,22 +231,20 @@ impl Central {
         self.shared.backend.system_devices(service_uuids).await
     }
 
+    pub async fn request_device(
+        &self,
+        options: RequestDeviceOptions,
+    ) -> Result<DeviceInfo, BluetoothError> {
+        self.shared.backend.request_device(options).await
+    }
+
     pub fn device(&self, id: &DeviceId) -> Device {
-        let state = {
-            let mut devices = self
-                .shared
-                .devices
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            devices
-                .entry(id.clone())
-                .or_insert_with(|| {
-                    Arc::new(DeviceState {
-                        services: std::sync::OnceLock::new(),
-                    })
-                })
-                .clone()
-        };
+        let state = self
+            .shared
+            .device_states()
+            .entry(id.clone())
+            .or_default()
+            .clone();
         Device {
             shared: Arc::clone(&self.shared),
             id: id.clone(),
@@ -190,6 +264,7 @@ pub struct ScanStream {
     receiver: broadcast::Receiver<ScanResult>,
     generation: u64,
     done: bool,
+    error: Option<BluetoothError>,
 }
 
 impl std::fmt::Debug for ScanStream {
@@ -212,11 +287,16 @@ impl ScanStream {
                 Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(broadcast::error::RecvError::Closed) => {
                     self.done = true;
+                    self.error = self.shared.backend.take_scan_error();
                     self.shared.owe_scan_stop(self.generation);
                     return None;
                 }
             }
         }
+    }
+
+    pub fn error(&self) -> Option<&BluetoothError> {
+        self.error.as_ref()
     }
 
     pub async fn stop(&mut self) {
@@ -315,33 +395,37 @@ impl Device {
         if options.timeout == Some(Duration::ZERO) {
             return Err(BluetoothError::new(ErrorKind::Timeout));
         }
+        self.shared.apply_disconnects();
         let (cancel_sender, mut cancel_receiver) = oneshot::channel::<()>();
         let _slot = CancelSlot::register(&self.shared, &self.id, cancel_sender);
-        let deadline = options
-            .timeout
-            .map(|timeout| tokio::time::Instant::now() + timeout);
+        let mut expired = std::pin::pin!(async {
+            match options.timeout {
+                Some(timeout) => clock::sleep(timeout).await,
+                None => std::future::pending().await,
+            }
+        });
         let mut remaining = options.max_attempts.max(1);
         loop {
-            let attempt = self.shared.backend.connect(&self.id);
-            let outcome = match deadline {
-                Some(deadline) => tokio::select! {
-                    outcome = attempt => outcome,
-                    _ = &mut cancel_receiver => {
-                        return Err(BluetoothError::new(ErrorKind::Cancelled))
-                    }
-                    _ = tokio::time::sleep_until(deadline) => {
-                        return Err(BluetoothError::new(ErrorKind::Timeout))
-                    }
-                },
-                None => tokio::select! {
-                    outcome = attempt => outcome,
-                    _ = &mut cancel_receiver => {
-                        return Err(BluetoothError::new(ErrorKind::Cancelled))
-                    }
-                },
+            let outcome = {
+                let attempt = self.shared.backend.connect(&self.id);
+                tokio::select! {
+                    outcome = attempt => Ok(outcome),
+                    _ = &mut cancel_receiver => Err(ErrorKind::Cancelled),
+                    () = &mut expired => Err(ErrorKind::Timeout),
+                }
+            };
+            let outcome = match outcome {
+                Ok(outcome) => outcome,
+                Err(kind) => {
+                    self.abandon_connect().await;
+                    return Err(BluetoothError::new(kind));
+                }
             };
             match outcome {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    self.state.forget();
+                    return Ok(());
+                }
                 Err(error) => {
                     let retry = remaining > 1
                         && error.kind() == ErrorKind::ConnectFailed
@@ -351,6 +435,20 @@ impl Device {
                     }
                     remaining -= 1;
                 }
+            }
+        }
+    }
+
+    async fn abandon_connect(&self) {
+        let others = self
+            .shared
+            .connect_slots()
+            .get(&self.id)
+            .is_some_and(|waiting| waiting.len() > 1);
+        if !others {
+            tokio::select! {
+                _ = self.shared.backend.cancel_connect(&self.id) => {}
+                () = clock::sleep(CANCEL_TIMEOUT) => {}
             }
         }
     }
@@ -370,6 +468,7 @@ impl Device {
     }
 
     pub async fn disconnect(&self) -> Result<(), BluetoothError> {
+        self.state.forget();
         self.shared.backend.disconnect(&self.id).await
     }
 
@@ -386,43 +485,74 @@ impl Device {
     }
 
     pub async fn discover_services(&self) -> Result<Vec<Service>, BluetoothError> {
-        if let Some(services) = self.state.services.get() {
-            return Ok(services.clone());
+        self.shared.watch_disconnects().await;
+        if let Some(services) = self.cached() {
+            return Ok(services.to_vec());
         }
+        let epoch = self.state.discovery().epoch;
         let services = self.shared.backend.discover_services(&self.id).await?;
-        let _ = self.state.services.set(services.clone());
+        self.shared.apply_disconnects();
+        let mut discovery = self.state.discovery();
+        if discovery.epoch == epoch {
+            discovery.services = Some(Arc::new(services.clone()));
+        }
         Ok(services)
     }
 
-    pub fn services(&self) -> &[Service] {
-        self.state
-            .services
-            .get()
-            .map_or(&[], |services| services.as_slice())
+    pub fn services(&self) -> Vec<Service> {
+        self.cached()
+            .map_or_else(Vec::new, |services| services.to_vec())
     }
 
-    pub fn service(&self, uuid: Uuid) -> Result<&Service, BluetoothError> {
-        let services = self.discovered()?;
-        services
+    pub fn service(&self, uuid: Uuid) -> Result<Service, BluetoothError> {
+        self.discovered()?
             .iter()
             .find(|service| service.uuid == uuid)
+            .cloned()
             .ok_or_else(|| BluetoothError::new(ErrorKind::ServiceNotFound))
     }
 
-    pub fn characteristic(&self, uuid: Uuid) -> Result<&Characteristic, BluetoothError> {
-        let services = self.discovered()?;
-        services
+    pub fn characteristic(&self, uuid: Uuid) -> Result<Characteristic, BluetoothError> {
+        self.discovered()?
             .iter()
             .flat_map(|service| &service.characteristics)
+            .find(|characteristic| characteristic.uuid == uuid)
+            .cloned()
+            .ok_or_else(|| BluetoothError::new(ErrorKind::CharacteristicNotFound))
+    }
+
+    pub fn characteristic_in(
+        &self,
+        service_uuid: Uuid,
+        uuid: Uuid,
+    ) -> Result<Characteristic, BluetoothError> {
+        self.service(service_uuid)?
+            .characteristics
+            .into_iter()
             .find(|characteristic| characteristic.uuid == uuid)
             .ok_or_else(|| BluetoothError::new(ErrorKind::CharacteristicNotFound))
     }
 
-    fn discovered(&self) -> Result<&[Service], BluetoothError> {
-        self.state
-            .services
-            .get()
-            .map(|services| services.as_slice())
+    pub fn descriptor_in(
+        &self,
+        service_uuid: Uuid,
+        characteristic_uuid: Uuid,
+        uuid: Uuid,
+    ) -> Result<Descriptor, BluetoothError> {
+        self.characteristic_in(service_uuid, characteristic_uuid)?
+            .descriptors
+            .into_iter()
+            .find(|descriptor| descriptor.uuid == uuid)
+            .ok_or_else(|| BluetoothError::new(ErrorKind::DescriptorNotFound))
+    }
+
+    fn cached(&self) -> Option<Arc<Vec<Service>>> {
+        self.shared.apply_disconnects();
+        self.state.discovery().services.clone()
+    }
+
+    fn discovered(&self) -> Result<Arc<Vec<Service>>, BluetoothError> {
+        self.cached()
             .ok_or_else(|| BluetoothError::new(ErrorKind::ServicesNotDiscovered))
     }
 
@@ -471,12 +601,19 @@ impl Device {
         }
     }
 
+    async fn ready(&self, known: Result<(), BluetoothError>) -> Result<(), BluetoothError> {
+        match self.require_connected().await {
+            Err(error) if error.kind() == ErrorKind::Disconnected => Err(error),
+            connected => known.and(connected),
+        }
+    }
+
     pub async fn read_characteristic(
         &self,
         characteristic: &Characteristic,
     ) -> Result<Vec<u8>, BluetoothError> {
-        self.known_characteristic(&characteristic.service_uuid, &characteristic.uuid)?;
-        self.require_connected().await?;
+        self.ready(self.known_characteristic(&characteristic.service_uuid, &characteristic.uuid))
+            .await?;
         self.shared
             .backend
             .read_characteristic(&self.id, characteristic)
@@ -489,8 +626,8 @@ impl Device {
         data: &[u8],
         write_type: crate::backend::WriteType,
     ) -> Result<(), BluetoothError> {
-        self.known_characteristic(&characteristic.service_uuid, &characteristic.uuid)?;
-        self.require_connected().await?;
+        self.ready(self.known_characteristic(&characteristic.service_uuid, &characteristic.uuid))
+            .await?;
         self.shared
             .backend
             .write_characteristic(&self.id, characteristic, data, write_type)
@@ -501,8 +638,8 @@ impl Device {
         &self,
         characteristic: &Characteristic,
     ) -> Result<broadcast::Receiver<ValueNotification>, BluetoothError> {
-        self.known_characteristic(&characteristic.service_uuid, &characteristic.uuid)?;
-        self.require_connected().await?;
+        self.ready(self.known_characteristic(&characteristic.service_uuid, &characteristic.uuid))
+            .await?;
         self.shared
             .backend
             .subscribe_characteristic(&self.id, characteristic)
@@ -513,8 +650,8 @@ impl Device {
         &self,
         characteristic: &Characteristic,
     ) -> Result<(), BluetoothError> {
-        self.known_characteristic(&characteristic.service_uuid, &characteristic.uuid)?;
-        self.require_connected().await?;
+        self.ready(self.known_characteristic(&characteristic.service_uuid, &characteristic.uuid))
+            .await?;
         self.shared
             .backend
             .unsubscribe_characteristic(&self.id, characteristic)
@@ -525,8 +662,7 @@ impl Device {
         &self,
         descriptor: &Descriptor,
     ) -> Result<Vec<u8>, BluetoothError> {
-        self.known_descriptor(descriptor)?;
-        self.require_connected().await?;
+        self.ready(self.known_descriptor(descriptor)).await?;
         self.shared
             .backend
             .read_descriptor(&self.id, descriptor)
@@ -538,8 +674,10 @@ impl Device {
         descriptor: &Descriptor,
         data: &[u8],
     ) -> Result<(), BluetoothError> {
-        self.known_descriptor(descriptor)?;
-        self.require_connected().await?;
+        self.ready(self.known_descriptor(descriptor)).await?;
+        if descriptor.uuid.as_str() == CCCD {
+            return Err(BluetoothError::new(ErrorKind::DescriptorWriteNotAllowed));
+        }
         self.shared
             .backend
             .write_descriptor(&self.id, descriptor, data)
@@ -1032,10 +1170,115 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_timed_out_connect_is_cancelled_in_the_backend() {
+        let fake = FakeBackend::new();
+        let central = Central::new(fake.clone());
+        let id = DeviceId::new("watch");
+        fake.add_scanned_device(watch_result("watch"));
+        fake.hold_connect(&id);
+        let error = central
+            .device(&id)
+            .connect(ConnectOptions {
+                timeout: Some(Duration::from_millis(25)),
+                max_attempts: 1,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "ERR_BLUETOOTH_TIMEOUT");
+        assert_eq!(fake.cancelled_connects(), vec![id]);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_connect_is_cancelled_in_the_backend() {
+        let fake = FakeBackend::new();
+        let central = Central::new(fake.clone());
+        let id = DeviceId::new("watch");
+        fake.add_scanned_device(watch_result("watch"));
+        fake.hold_connect(&id);
+        let device = central.device(&id);
+        let connecting = tokio::spawn({
+            let device = device.clone();
+            async move { device.connect(ConnectOptions::default()).await }
+        });
+        tokio::task::yield_now().await;
+        device.cancel_connect().unwrap();
+        let error = connecting.await.unwrap().unwrap_err();
+        assert_eq!(error.code(), "ERR_BLUETOOTH_CANCELLED");
+        assert_eq!(fake.cancelled_connects(), vec![id]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_scan_says_why() {
+        let fake = FakeBackend::new();
+        let central = Central::new(fake.clone());
+        let mut stream = central.scan(ScanFilter::default()).await.unwrap();
+        fake.fail_scan(BluetoothError::new(ErrorKind::PoweredOff));
+        assert!(stream.recv().await.is_none());
+        assert_eq!(
+            stream.error().map(BluetoothError::code),
+            Some("ERR_BLUETOOTH_POWERED_OFF")
+        );
+        assert!(central.scan(ScanFilter::default()).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_requested_device_matches_a_filter() {
+        let fake = FakeBackend::new();
+        let central = Central::new(fake.clone());
+        fake.add_scanned_device(watch_result("watch"));
+        let options = RequestDeviceOptions {
+            filters: vec![crate::backend::DeviceFilter {
+                name_prefix: Some("wat".to_owned()),
+                ..Default::default()
+            }],
+            optional_services: vec![Uuid::parse("180F").unwrap()],
+        };
+        let chosen = central.request_device(options.clone()).await.unwrap();
+        assert_eq!(chosen.id, DeviceId::new("watch"));
+        assert_eq!(fake.device_requests(), vec![options]);
+        let nothing = RequestDeviceOptions {
+            filters: vec![crate::backend::DeviceFilter {
+                name: Some("phone".to_owned()),
+                ..Default::default()
+            }],
+            optional_services: Vec::new(),
+        };
+        let error = central.request_device(nothing).await.unwrap_err();
+        assert_eq!(error.code(), "ERR_BLUETOOTH_CANCELLED");
+    }
+
+    #[tokio::test]
+    async fn a_characteristic_can_be_named_by_its_service() {
+        let fake = FakeBackend::new();
+        let central = Central::new(fake.clone());
+        let id = DeviceId::new("watch");
+        fake.add_scanned_device(watch_result("watch"));
+        let mut services = heart_rate_services();
+        let mut other = services[0].clone();
+        other.uuid = Uuid::parse("180F").unwrap();
+        other.characteristics[0].service_uuid = other.uuid.clone();
+        other.characteristics[0].value = Some(vec![1]);
+        services.push(other);
+        fake.set_services(&id, services);
+        let device = central.device(&id);
+        device.connect(ConnectOptions::default()).await.unwrap();
+        device.discover_services().await.unwrap();
+        let second = device
+            .characteristic_in(Uuid::parse("180F").unwrap(), Uuid::parse("2A37").unwrap())
+            .unwrap();
+        assert_eq!(device.read_characteristic(&second).await.unwrap(), vec![1]);
+    }
+
+    #[tokio::test]
     async fn system_devices_pass_through() {
         let fake = FakeBackend::new();
         let central = Central::new(fake.clone());
         fake.add_scanned_device(watch_result("watch"));
+        central
+            .device(&DeviceId::new("watch"))
+            .connect(ConnectOptions::default())
+            .await
+            .unwrap();
         let devices = central.system_devices(&[]).await.unwrap();
         assert_eq!(devices.len(), 1);
         assert_eq!(devices[0].id, DeviceId::new("watch"));

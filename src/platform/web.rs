@@ -14,6 +14,16 @@ fn web_error_name_to_kind(name: &str) -> ErrorKind {
 }
 
 #[cfg_attr(not(target_family = "wasm"), cfg_attr(not(test), expect(dead_code)))]
+fn web_chooser_error_kind(name: &str) -> ErrorKind {
+    match name {
+        "NotFoundError" => ErrorKind::Cancelled,
+        "SecurityError" => ErrorKind::Unauthorized,
+        "TypeError" => ErrorKind::InvalidIdentifiers,
+        _ => ErrorKind::Backend,
+    }
+}
+
+#[cfg_attr(not(target_family = "wasm"), cfg_attr(not(test), expect(dead_code)))]
 fn web_property_bit(name: &str) -> Option<u16> {
     match name {
         "broadcast" => Some(CharacteristicProperties::BROADCAST.bits()),
@@ -68,6 +78,23 @@ mod tests {
     }
 
     #[test]
+    fn a_dismissed_chooser_is_a_cancel_not_a_missing_device() {
+        assert_eq!(
+            web_chooser_error_kind("NotFoundError"),
+            ErrorKind::Cancelled
+        );
+        assert_eq!(
+            web_chooser_error_kind("SecurityError"),
+            ErrorKind::Unauthorized
+        );
+        assert_eq!(
+            web_chooser_error_kind("TypeError"),
+            ErrorKind::InvalidIdentifiers
+        );
+        assert_eq!(web_chooser_error_kind("NetworkError"), ErrorKind::Backend);
+    }
+
+    #[test]
     fn web_property_flags_map_to_spec_bits() {
         let bit = |flag: &str| web_property_bit(flag).map(CharacteristicProperties::from_bits);
         assert_eq!(bit("broadcast"), Some(CharacteristicProperties::BROADCAST));
@@ -101,42 +128,53 @@ mod native {
     use std::rc::Rc;
     use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
     use std::task::{Context, Poll, Waker};
+    use std::time::Duration;
 
     use tokio::sync::broadcast;
     use wasm_bindgen::{JsCast, closure::Closure, prelude::*};
 
     use crate::backend::{
         AdapterState, BackendFuture, CentralBackend, Characteristic, CharacteristicProperties,
-        ConnectionEvent, Descriptor, DeviceId, DeviceInfo, ScanFilter, ScanResult, Service, Uuid,
-        ValueNotification, WriteType,
+        ConnectionEvent, Descriptor, DeviceId, DeviceInfo, RequestDeviceOptions, ScanFilter,
+        ScanResult, Service, Uuid, ValueNotification, WriteType,
     };
+    use crate::clock;
     use crate::error::{BluetoothError, ErrorKind};
 
-    use super::{web_error_name_to_kind, web_property_bit};
+    use super::{web_chooser_error_kind, web_error_name_to_kind, web_property_bit};
+
+    const WEB_TIMEOUT: Duration = Duration::from_secs(30);
 
     #[wasm_bindgen]
     extern "C" {
         type Bluetooth;
 
-        #[wasm_bindgen(method, catch)]
+        #[wasm_bindgen(method, catch, js_name = "getAvailability")]
         fn get_availability(this: &Bluetooth) -> Result<js_sys::Promise, JsValue>;
 
-        #[wasm_bindgen(method, catch)]
+        #[wasm_bindgen(method, catch, js_name = "requestDevice")]
         fn request_device(
             this: &Bluetooth,
-            options: &RequestDeviceOptions,
+            options: &ChooserOptions,
         ) -> Result<js_sys::Promise, JsValue>;
 
-        type RequestDeviceOptions;
+        #[wasm_bindgen(method, catch, js_name = "addEventListener")]
+        fn add_availability_listener(
+            this: &Bluetooth,
+            type_: &str,
+            listener: &js_sys::Function,
+        ) -> Result<(), JsValue>;
+
+        type ChooserOptions;
 
         #[wasm_bindgen(method, setter)]
-        fn set_filters(this: &RequestDeviceOptions, filters: &js_sys::Array);
+        fn set_filters(this: &ChooserOptions, filters: &js_sys::Array);
 
-        #[wasm_bindgen(method, setter)]
-        fn set_optional_services(this: &RequestDeviceOptions, services: &js_sys::Array);
+        #[wasm_bindgen(method, setter, js_name = "optionalServices")]
+        fn set_optional_services(this: &ChooserOptions, services: &js_sys::Array);
 
-        #[wasm_bindgen(method, setter)]
-        fn set_accept_all_devices(this: &RequestDeviceOptions, accept: bool);
+        #[wasm_bindgen(method, setter, js_name = "acceptAllDevices")]
+        fn set_accept_all_devices(this: &ChooserOptions, accept: bool);
 
         #[derive(Clone)]
         type BluetoothDevice;
@@ -150,14 +188,14 @@ mod native {
         #[wasm_bindgen(method, getter)]
         fn name(this: &BluetoothDevice) -> Option<String>;
 
-        #[wasm_bindgen(method, catch)]
+        #[wasm_bindgen(method, catch, js_name = "addEventListener")]
         fn add_event_listener(
             this: &BluetoothDevice,
             type_: &str,
             listener: &js_sys::Function,
         ) -> Result<(), JsValue>;
 
-        #[wasm_bindgen(method, catch)]
+        #[wasm_bindgen(method, catch, js_name = "removeEventListener")]
         fn remove_event_listener(
             this: &BluetoothDevice,
             type_: &str,
@@ -175,7 +213,7 @@ mod native {
         #[wasm_bindgen(method)]
         fn disconnect(this: &BluetoothRemoteGATTServer);
 
-        #[wasm_bindgen(method, catch)]
+        #[wasm_bindgen(method, catch, js_name = "getPrimaryServices")]
         fn get_primary_services(
             this: &BluetoothRemoteGATTServer,
         ) -> Result<js_sys::Promise, JsValue>;
@@ -186,10 +224,15 @@ mod native {
         #[wasm_bindgen(method, getter, js_name = "uuid")]
         fn service_uuid(this: &BluetoothRemoteGATTService) -> String;
 
-        #[wasm_bindgen(method, getter)]
+        #[wasm_bindgen(method, getter, js_name = "isPrimary")]
         fn is_primary(this: &BluetoothRemoteGATTService) -> bool;
 
-        #[wasm_bindgen(method, catch)]
+        #[wasm_bindgen(method, catch, js_name = "getIncludedServices")]
+        fn get_included_services(
+            this: &BluetoothRemoteGATTService,
+        ) -> Result<js_sys::Promise, JsValue>;
+
+        #[wasm_bindgen(method, catch, js_name = "getCharacteristics")]
         fn get_characteristics(
             this: &BluetoothRemoteGATTService,
         ) -> Result<js_sys::Promise, JsValue>;
@@ -206,33 +249,33 @@ mod native {
         #[wasm_bindgen(method, getter)]
         fn value(this: &BluetoothRemoteGATTCharacteristic) -> JsValue;
 
-        #[wasm_bindgen(method, catch)]
+        #[wasm_bindgen(method, catch, js_name = "readValue")]
         fn read_value(this: &BluetoothRemoteGATTCharacteristic)
         -> Result<js_sys::Promise, JsValue>;
 
-        #[wasm_bindgen(method, catch)]
+        #[wasm_bindgen(method, catch, js_name = "writeValueWithResponse")]
         fn write_value_with_response(
             this: &BluetoothRemoteGATTCharacteristic,
             value: &js_sys::Object,
         ) -> Result<js_sys::Promise, JsValue>;
 
-        #[wasm_bindgen(method, catch)]
+        #[wasm_bindgen(method, catch, js_name = "writeValueWithoutResponse")]
         fn write_value_without_response(
             this: &BluetoothRemoteGATTCharacteristic,
             value: &js_sys::Object,
         ) -> Result<js_sys::Promise, JsValue>;
 
-        #[wasm_bindgen(method, catch)]
+        #[wasm_bindgen(method, catch, js_name = "getDescriptors")]
         fn get_descriptors(
             this: &BluetoothRemoteGATTCharacteristic,
         ) -> Result<js_sys::Promise, JsValue>;
 
-        #[wasm_bindgen(method, catch)]
+        #[wasm_bindgen(method, catch, js_name = "startNotifications")]
         fn start_notifications(
             this: &BluetoothRemoteGATTCharacteristic,
         ) -> Result<js_sys::Promise, JsValue>;
 
-        #[wasm_bindgen(method, catch)]
+        #[wasm_bindgen(method, catch, js_name = "stopNotifications")]
         fn stop_notifications(
             this: &BluetoothRemoteGATTCharacteristic,
         ) -> Result<js_sys::Promise, JsValue>;
@@ -279,11 +322,13 @@ mod native {
         let mut handler = QUIET_HANDLER.lock();
         handler
             .get_or_insert_with(|| {
-                let noop: Closure<dyn FnMut(JsValue)> = Closure::own_aborting(|_| ());
+                let noop: JsCallback = Closure::own_aborting(|_| ());
                 js_sys::Function::from(noop.into_js_value())
             })
             .clone()
     }
+
+    type JsCallback = Closure<dyn FnMut(JsValue)>;
 
     struct JsMutex<T>(Mutex<T>);
 
@@ -310,8 +355,8 @@ mod native {
 
     struct PromiseFuture {
         slot: Rc<RefCell<PromiseSlot>>,
-        _on_fulfilled: Closure<dyn FnMut(JsValue)>,
-        _on_rejected: Closure<dyn FnMut(JsValue)>,
+        _on_fulfilled: JsCallback,
+        _on_rejected: JsCallback,
     }
 
     fn promise_future(promise: &js_sys::Promise) -> PromiseFuture {
@@ -320,15 +365,13 @@ mod native {
             waker: None,
         }));
         let fulfilled = Rc::clone(&slot);
-        let on_fulfilled: Closure<dyn FnMut(JsValue)> =
-            Closure::own_aborting(move |value: JsValue| {
-                finish_slot(&fulfilled, Ok(value));
-            });
+        let on_fulfilled: JsCallback = Closure::own_aborting(move |value: JsValue| {
+            finish_slot(&fulfilled, Ok(value));
+        });
         let rejected = Rc::clone(&slot);
-        let on_rejected: Closure<dyn FnMut(JsValue)> =
-            Closure::own_aborting(move |error: JsValue| {
-                finish_slot(&rejected, Err(error));
-            });
+        let on_rejected: JsCallback = Closure::own_aborting(move |error: JsValue| {
+            finish_slot(&rejected, Err(error));
+        });
         let derived = promise.then2(&on_fulfilled, &on_rejected);
         let quiet: QuietPromise = derived.unchecked_into();
         let _ = quiet.quiet_catch(&quiet_handler());
@@ -419,14 +462,107 @@ mod native {
         web_error_or(error, ErrorKind::Backend)
     }
 
+    async fn bounded(
+        promise: &js_sys::Promise,
+    ) -> Result<Result<JsValue, JsValue>, BluetoothError> {
+        tokio::select! {
+            biased;
+            outcome = promise_future(promise) => Ok(outcome),
+            () = clock::sleep(WEB_TIMEOUT) => Err(BluetoothError::new(ErrorKind::Timeout)),
+        }
+    }
+
     async fn settle(
         promise: js_sys::Promise,
         fallback: ErrorKind,
     ) -> Result<JsValue, BluetoothError> {
-        match promise_future(&promise).await {
-            Ok(value) => Ok(value),
-            Err(error) => Err(web_error_or(error, fallback)),
+        bounded(&promise)
+            .await?
+            .map_err(|error| web_error_or(error, fallback))
+    }
+
+    async fn attributes(
+        call: Result<js_sys::Promise, JsValue>,
+    ) -> Result<js_sys::Array, BluetoothError> {
+        let promise = call.map_err(js_throw)?;
+        match bounded(&promise).await? {
+            Ok(list) => Ok(js_sys::Array::from(&list)),
+            Err(error)
+                if matches!(
+                    error_name(&error).as_str(),
+                    "NotFoundError" | "NotSupportedError"
+                ) =>
+            {
+                Ok(js_sys::Array::new())
+            }
+            Err(error) => Err(web_error_or(error, ErrorKind::ServicesDiscoveryFailed)),
         }
+    }
+
+    async fn included_services(
+        service: &BluetoothRemoteGATTService,
+    ) -> Result<Vec<Uuid>, BluetoothError> {
+        let Ok(call) = service.get_included_services() else {
+            return Ok(Vec::new());
+        };
+        attributes(Ok(call))
+            .await?
+            .iter()
+            .map(|included| {
+                parse_uuid(
+                    included
+                        .unchecked_into::<BluetoothRemoteGATTService>()
+                        .service_uuid(),
+                )
+            })
+            .collect()
+    }
+
+    fn uuid_array(uuids: &[Uuid]) -> js_sys::Array {
+        let array = js_sys::Array::new();
+        for uuid in uuids {
+            array.push(&JsValue::from_str(uuid.as_str()));
+        }
+        array
+    }
+
+    fn set_property(
+        target: &js_sys::Object,
+        name: &str,
+        value: &JsValue,
+    ) -> Result<(), BluetoothError> {
+        js_sys::Reflect::set(target, &JsValue::from_str(name), value)
+            .map(|_| ())
+            .map_err(js_throw)
+    }
+
+    fn chooser_options(options: &RequestDeviceOptions) -> Result<ChooserOptions, BluetoothError> {
+        let chooser: ChooserOptions = js_sys::Object::new().unchecked_into();
+        if options.filters.is_empty() {
+            chooser.set_accept_all_devices(true);
+        } else {
+            let filters = js_sys::Array::new();
+            for filter in &options.filters {
+                let entry = js_sys::Object::new();
+                if !filter.service_uuids.is_empty() {
+                    set_property(&entry, "services", &uuid_array(&filter.service_uuids))?;
+                }
+                if let Some(name) = &filter.name {
+                    set_property(&entry, "name", &JsValue::from_str(name))?;
+                }
+                if let Some(prefix) = &filter.name_prefix {
+                    set_property(&entry, "namePrefix", &JsValue::from_str(prefix))?;
+                }
+                filters.push(&entry);
+            }
+            chooser.set_filters(&filters);
+        }
+        chooser.set_optional_services(&uuid_array(&options.optional_services));
+        Ok(chooser)
+    }
+
+    fn chooser_error(error: JsValue) -> BluetoothError {
+        BluetoothError::new(web_chooser_error_kind(&error_name(&error)))
     }
 
     const WEB_PROPERTY_FLAGS: [&str; 8] = [
@@ -478,12 +614,12 @@ mod native {
 
     struct WebDevice {
         device: BluetoothDevice,
-        disconnected: Closure<dyn FnMut(JsValue)>,
+        disconnected: JsCallback,
     }
 
     struct Subscription {
         characteristic: BluetoothRemoteGATTCharacteristic,
-        values: Closure<dyn FnMut(JsValue)>,
+        values: JsCallback,
         sender: broadcast::Sender<ValueNotification>,
     }
 
@@ -496,6 +632,8 @@ mod native {
 
     pub struct WebCentral {
         events: broadcast::Sender<ConnectionEvent>,
+        states: broadcast::Sender<AdapterState>,
+        availability: JsMutex<Option<JsCallback>>,
         devices: JsMutex<HashMap<DeviceId, WebDevice>>,
         handles: JsMutex<GattHandles>,
         subscriptions: JsMutex<HashMap<(DeviceId, Uuid, Uuid), Subscription>>,
@@ -505,6 +643,8 @@ mod native {
         let (events, _) = broadcast::channel(32);
         Arc::new(WebCentral {
             events,
+            states: broadcast::channel(32).0,
+            availability: JsMutex::new(None),
             devices: JsMutex::new(HashMap::new()),
             handles: JsMutex::new(GattHandles::default()),
             subscriptions: JsMutex::new(HashMap::new()),
@@ -513,11 +653,6 @@ mod native {
 
     pub fn central_backend() -> Arc<dyn CentralBackend> {
         (*CENTRAL).clone()
-    }
-
-    #[expect(dead_code)]
-    pub async fn request_device(filter: ScanFilter) -> Result<DeviceId, BluetoothError> {
-        CENTRAL.request_device(filter).await
     }
 
     impl WebCentral {
@@ -565,74 +700,98 @@ mod native {
         }
 
         fn drop_handles(&self, id: &DeviceId) {
-            self.handles.lock().services.retain(|key, _| key.0 != *id);
-            self.handles
-                .lock()
-                .characteristics
-                .retain(|key, _| key.0 != *id);
-            self.handles
-                .lock()
-                .descriptors
-                .retain(|key, _| key.0 != *id);
+            let mut handles = self.handles.lock();
+            handles.services.retain(|key, _| key.0 != *id);
+            handles.characteristics.retain(|key, _| key.0 != *id);
+            handles.descriptors.retain(|key, _| key.0 != *id);
         }
 
-        async fn request_device(&self, filter: ScanFilter) -> Result<DeviceId, BluetoothError> {
-            if !filter.device_ids.is_empty() {
-                return Err(BluetoothError::new(ErrorKind::InvalidIdentifiers));
+        fn forget(&self, id: &DeviceId) {
+            self.drop_handles(id);
+            let stale: Vec<Subscription> = {
+                let mut subscriptions = self.subscriptions.lock();
+                let keys: Vec<_> = subscriptions
+                    .keys()
+                    .filter(|key| key.0 == *id)
+                    .cloned()
+                    .collect();
+                keys.iter()
+                    .filter_map(|key| subscriptions.remove(key))
+                    .collect()
+            };
+            for subscription in stale {
+                let listener = js_sys::Function::from(subscription.values.as_js_value().clone());
+                let _ = subscription
+                    .characteristic
+                    .remove_value_listener("characteristicvaluechanged", &listener);
             }
+        }
+
+        fn watch_availability(&self) -> Result<(), BluetoothError> {
+            let Some(bluetooth) = web_bluetooth() else {
+                return Ok(());
+            };
+            let mut slot = self.availability.lock();
+            if slot.is_some() {
+                return Ok(());
+            }
+            let states = self.states.clone();
+            let changed: JsCallback = Closure::own_aborting(move |event: JsValue| {
+                let available = js_get(&event, "value").and_then(|value| value.as_bool());
+                let _ = states.send(if available == Some(true) {
+                    AdapterState::On
+                } else {
+                    AdapterState::Unsupported
+                });
+            });
+            let listener = js_sys::Function::from(changed.as_js_value().clone());
+            bluetooth
+                .add_availability_listener("availabilitychanged", &listener)
+                .map_err(js_throw)?;
+            *slot = Some(changed);
+            Ok(())
+        }
+
+        async fn choose_device(
+            &self,
+            options: RequestDeviceOptions,
+        ) -> Result<DeviceInfo, BluetoothError> {
             let bluetooth =
                 web_bluetooth().ok_or_else(|| BluetoothError::new(ErrorKind::Unsupported))?;
-            let services = js_sys::Array::new();
-            for uuid in &filter.service_uuids {
-                services.push(&JsValue::from_str(uuid.as_str()));
-            }
-            let options: RequestDeviceOptions = js_sys::Object::new().unchecked_into();
-            if services.length() == 0 {
-                options.set_accept_all_devices(true);
-            } else {
-                let matches = js_sys::Object::new();
-                js_sys::Reflect::set(&matches, &JsValue::from_str("services"), &services)
-                    .map_err(|_| BluetoothError::new(ErrorKind::InvalidIdentifiers))?;
-                let filters = js_sys::Array::new();
-                filters.push(&matches);
-                options.set_filters(&filters);
-            }
-            options.set_optional_services(&js_sys::Array::new());
-            let promise = bluetooth
-                .request_device(&options)
-                .map_err(|_| BluetoothError::new(ErrorKind::InvalidIdentifiers))?;
-            let picked = settle(promise, ErrorKind::InvalidIdentifiers).await?;
+            let chooser = chooser_options(&options)?;
+            let promise = bluetooth.request_device(&chooser).map_err(chooser_error)?;
+            let picked = promise_future(&promise).await.map_err(chooser_error)?;
             let device: BluetoothDevice = picked.unchecked_into();
             let id = DeviceId::new(device.id());
-            let events = self.events.clone();
-            let disconnected: Closure<dyn FnMut(JsValue)> =
-                Closure::own_aborting(move |event: JsValue| {
-                    let id = js_get(&event, "target").and_then(|target| js_get(&target, "id"));
-                    if let Some(id) = id.and_then(|id| id.as_string()) {
-                        let _ = events.send(ConnectionEvent::Disconnected(DeviceId::new(id)));
-                    }
-                });
+            let info = DeviceInfo {
+                id: id.clone(),
+                name: device.name(),
+            };
+            let lost = id.clone();
+            let disconnected: JsCallback = Closure::own_aborting(move |_: JsValue| {
+                CENTRAL.forget(&lost);
+                let _ = CENTRAL
+                    .events
+                    .send(ConnectionEvent::Disconnected(lost.clone()));
+            });
             let listener = js_sys::Function::from(disconnected.as_js_value().clone());
             device
                 .add_event_listener("gattserverdisconnected", &listener)
                 .map_err(js_throw)?;
-            let retired = {
-                let mut devices = self.devices.lock();
-                devices.insert(
-                    id.clone(),
-                    WebDevice {
-                        device,
-                        disconnected,
-                    },
-                )
-            };
+            let retired = self.devices.lock().insert(
+                id,
+                WebDevice {
+                    device,
+                    disconnected,
+                },
+            );
             if let Some(retired) = retired {
                 let old = js_sys::Function::from(retired.disconnected.as_js_value().clone());
                 let _ = retired
                     .device
                     .remove_event_listener("gattserverdisconnected", &old);
             }
-            Ok(id)
+            Ok(info)
         }
 
         async fn connect_inner(&self, id: &DeviceId) -> Result<(), BluetoothError> {
@@ -642,7 +801,10 @@ mod native {
                 return Err(BluetoothError::new(ErrorKind::AlreadyConnected));
             }
             let promise = gatt.connect().map_err(js_throw)?;
-            settle(promise, ErrorKind::ConnectFailed).await?;
+            if let Err(error) = settle(promise, ErrorKind::ConnectFailed).await {
+                gatt.disconnect();
+                return Err(error);
+            }
             let _ = self.events.send(ConnectionEvent::Connected(id.clone()));
             Ok(())
         }
@@ -672,23 +834,13 @@ mod native {
                 return Err(BluetoothError::new(ErrorKind::DeviceNotConnected));
             }
             self.drop_handles(id);
-            let services_js = settle(
-                gatt.get_primary_services().map_err(js_throw)?,
-                ErrorKind::ServicesDiscoveryFailed,
-            )
-            .await?;
-            let services_array = js_sys::Array::from(&services_js);
+            let services_array = attributes(gatt.get_primary_services()).await?;
             let mut services = Vec::with_capacity(services_array.length() as usize);
             for index in 0..services_array.length() {
                 let service: BluetoothRemoteGATTService =
                     services_array.get(index).unchecked_into();
                 let service_uuid = parse_uuid(service.service_uuid())?;
-                let characteristics_js = settle(
-                    service.get_characteristics().map_err(js_throw)?,
-                    ErrorKind::ServicesDiscoveryFailed,
-                )
-                .await?;
-                let characteristics_array = js_sys::Array::from(&characteristics_js);
+                let characteristics_array = attributes(service.get_characteristics()).await?;
                 let mut characteristics =
                     Vec::with_capacity(characteristics_array.length() as usize);
                 for index in 0..characteristics_array.length() {
@@ -699,6 +851,7 @@ mod native {
                             .await?,
                     );
                 }
+                let included_services = included_services(&service).await?;
                 self.handles
                     .lock()
                     .services
@@ -707,7 +860,7 @@ mod native {
                     uuid: service_uuid,
                     primary: service.is_primary(),
                     characteristics,
-                    included_services: Vec::new(),
+                    included_services,
                 });
             }
             Ok(services)
@@ -720,12 +873,7 @@ mod native {
             characteristic: BluetoothRemoteGATTCharacteristic,
         ) -> Result<Characteristic, BluetoothError> {
             let characteristic_uuid = parse_uuid(characteristic.characteristic_uuid())?;
-            let descriptors_js = settle(
-                characteristic.get_descriptors().map_err(js_throw)?,
-                ErrorKind::ServicesDiscoveryFailed,
-            )
-            .await?;
-            let descriptors_array = js_sys::Array::from(&descriptors_js);
+            let descriptors_array = attributes(characteristic.get_descriptors()).await?;
             let mut descriptors = Vec::with_capacity(descriptors_array.length() as usize);
             for index in 0..descriptors_array.length() {
                 let descriptor: BluetoothRemoteGATTDescriptor =
@@ -744,6 +892,7 @@ mod native {
                     uuid: descriptor_uuid,
                     characteristic_uuid: characteristic_uuid.clone(),
                     service_uuid: service_uuid.clone(),
+                    value: None,
                 });
             }
             let current = characteristic.value();
@@ -814,33 +963,34 @@ mod native {
                 return Ok(subscription.sender.subscribe());
             }
             let handle = self.characteristic_handle(id, characteristic)?;
-            settle(
-                handle.start_notifications().map_err(js_throw)?,
-                ErrorKind::CharacteristicNotifyChangeFailed,
-            )
-            .await?;
             let sender = broadcast::channel(32).0;
             let receiver = sender.subscribe();
             let notified = characteristic.clone();
             let events = sender.clone();
-            let values: Closure<dyn FnMut(JsValue)> =
-                Closure::own_aborting(move |event: JsValue| {
-                    let value =
-                        js_get(&event, "target").and_then(|target| js_get(&target, "value"));
-                    let value = value.and_then(|value| {
-                        value_bytes(&value, ErrorKind::CharacteristicInvalidDataFormat).ok()
-                    });
-                    if let Some(bytes) = value {
-                        let _ = events.send(ValueNotification {
-                            characteristic: notified.clone(),
-                            value: bytes,
-                        });
-                    }
+            let values: JsCallback = Closure::own_aborting(move |event: JsValue| {
+                let value = js_get(&event, "target").and_then(|target| js_get(&target, "value"));
+                let value = value.and_then(|value| {
+                    value_bytes(&value, ErrorKind::CharacteristicInvalidDataFormat).ok()
                 });
+                if let Some(bytes) = value {
+                    let _ = events.send(ValueNotification {
+                        characteristic: notified.clone(),
+                        value: bytes,
+                    });
+                }
+            });
             let listener = js_sys::Function::from(values.as_js_value().clone());
             handle
                 .add_value_listener("characteristicvaluechanged", &listener)
                 .map_err(js_throw)?;
+            let started = match handle.start_notifications() {
+                Ok(promise) => settle(promise, ErrorKind::CharacteristicNotifyChangeFailed).await,
+                Err(error) => Err(js_throw(error)),
+            };
+            if let Err(error) = started {
+                let _ = handle.remove_value_listener("characteristicvaluechanged", &listener);
+                return Err(error);
+            }
             let winner = {
                 let mut subscriptions = self.subscriptions.lock();
                 match subscriptions.get(&key) {
@@ -943,7 +1093,11 @@ mod native {
         fn state_changes(
             &self,
         ) -> BackendFuture<'_, Result<broadcast::Receiver<AdapterState>, BluetoothError>> {
-            Box::pin(ready(Ok(broadcast::channel(32).1)))
+            Box::pin(on_main(async move {
+                let receiver = self.states.subscribe();
+                self.watch_availability()?;
+                Ok(receiver)
+            }))
         }
 
         fn start_scan(
@@ -957,21 +1111,37 @@ mod native {
             Box::pin(ready(Ok(())))
         }
 
+        fn request_device(
+            &self,
+            options: RequestDeviceOptions,
+        ) -> BackendFuture<'_, Result<DeviceInfo, BluetoothError>> {
+            Box::pin(on_main(async move { self.choose_device(options).await }))
+        }
+
         fn system_devices(
             &self,
-            _service_uuids: &[Uuid],
+            service_uuids: &[Uuid],
         ) -> BackendFuture<'_, Result<Vec<DeviceInfo>, BluetoothError>> {
+            let wanted = service_uuids.to_vec();
             Box::pin(on_main(async move {
-                let devices = self
-                    .devices
-                    .lock()
+                let devices = self.devices.lock();
+                let handles = self.handles.lock();
+                Ok(devices
                     .iter()
+                    .filter(|(id, entry)| {
+                        entry.device.gatt().connected()
+                            && (wanted.is_empty()
+                                || wanted.iter().any(|uuid| {
+                                    handles
+                                        .services
+                                        .contains_key(&((*id).clone(), uuid.clone()))
+                                }))
+                    })
                     .map(|(id, entry)| DeviceInfo {
                         id: id.clone(),
                         name: entry.device.name(),
                     })
-                    .collect();
-                Ok(devices)
+                    .collect())
             }))
         }
 
@@ -1002,7 +1172,7 @@ mod native {
             _id: &DeviceId,
             _mtu: u16,
         ) -> BackendFuture<'_, Result<u16, BluetoothError>> {
-            Box::pin(ready(Ok(23)))
+            Box::pin(ready(Err(BluetoothError::new(ErrorKind::Unsupported))))
         }
 
         fn discover_services(

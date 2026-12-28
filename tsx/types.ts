@@ -68,10 +68,32 @@ export function scanFilterMatches(filter: ScanFilter, result: ScanResult): boole
   return byService && byDevice;
 }
 
+export function deviceFilterMatches(
+  filter: DeviceFilter,
+  device: { name?: string; serviceUuids: Uuid[] },
+): boolean {
+  const byService = (filter.serviceUuids ?? []).every((uuid) => device.serviceUuids.includes(uuid));
+  const byName = filter.name === undefined || device.name === filter.name;
+  const byPrefix = filter.namePrefix === undefined || (device.name?.startsWith(filter.namePrefix) ?? false);
+  return byService && byName && byPrefix;
+}
+
 export interface Descriptor {
   uuid: Uuid;
   characteristicUuid: Uuid;
   serviceUuid: Uuid;
+  value?: Uint8Array;
+}
+
+export interface DeviceFilter {
+  serviceUuids?: Uuid[];
+  name?: string;
+  namePrefix?: string;
+}
+
+export interface RequestDeviceOptions {
+  filters?: DeviceFilter[];
+  optionalServices?: Uuid[];
 }
 
 export interface Characteristic {
@@ -117,12 +139,21 @@ function copyBytes(value: Uint8Array): Uint8Array {
   return new Uint8Array(value);
 }
 
+export function cloneDescriptor(descriptor: Descriptor): Descriptor {
+  return {
+    uuid: descriptor.uuid,
+    characteristicUuid: descriptor.characteristicUuid,
+    serviceUuid: descriptor.serviceUuid,
+    value: descriptor.value === undefined ? undefined : copyBytes(descriptor.value),
+  };
+}
+
 export function cloneCharacteristic(characteristic: Characteristic): Characteristic {
   return {
     uuid: characteristic.uuid,
     serviceUuid: characteristic.serviceUuid,
     properties: { ...characteristic.properties },
-    descriptors: characteristic.descriptors.map((descriptor) => ({ ...descriptor })),
+    descriptors: characteristic.descriptors.map(cloneDescriptor),
     value: characteristic.value === undefined ? undefined : copyBytes(characteristic.value),
   };
 }

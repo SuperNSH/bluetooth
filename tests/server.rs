@@ -58,7 +58,7 @@ async fn advertise_twice_in_progress() {
     resolves(server.advertise(AdvertiseOptions::default()))
         .await
         .unwrap();
-    assert!(server.is_advertising());
+    assert!(server.is_advertising().await);
     let error = resolves(server.advertise(AdvertiseOptions::default()))
         .await
         .unwrap_err();
@@ -66,20 +66,17 @@ async fn advertise_twice_in_progress() {
 
     resolves(server.stop_advertising()).await.unwrap();
     resolves(server.stop_advertising()).await.unwrap();
-    assert!(!server.is_advertising());
+    assert!(!server.is_advertising().await);
 }
 
 #[tokio::test]
 async fn advertise_unsupported_on_platform() {
-    if let Err(error) = Server::platform_server() {
-        assert_eq!(error.code(), "ERR_BLUETOOTH_UNSUPPORTED");
-    }
     let server = Server::new(Arc::new(UnsupportedServer));
     let error = resolves(server.advertise(AdvertiseOptions::default()))
         .await
         .unwrap_err();
     assert_eq!(error.code(), "ERR_BLUETOOTH_UNSUPPORTED");
-    assert!(!server.is_advertising());
+    assert!(!server.is_advertising().await);
 }
 
 #[tokio::test]
@@ -96,11 +93,11 @@ async fn advertise_failure_coded() {
     assert_eq!(error.code(), "ERR_BLUETOOTH_ADVERTISE_FAILED");
     assert_eq!(error.status(), Some(6));
 
-    assert!(!server.is_advertising());
+    assert!(!server.is_advertising().await);
     resolves(server.advertise(AdvertiseOptions::default()))
         .await
         .unwrap();
-    assert!(server.is_advertising());
+    assert!(server.is_advertising().await);
 }
 
 #[tokio::test]

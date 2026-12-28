@@ -243,6 +243,13 @@ pub(super) mod wire {
             put_count(&mut out, characteristic.descriptors.len(), too_deep)?;
             for descriptor in &characteristic.descriptors {
                 put_uuid(&mut out, &descriptor.uuid, too_deep)?;
+                match &descriptor.value {
+                    Some(value) => {
+                        out.push(1);
+                        put_bytes(&mut out, value, ErrorKind::DescriptorWriteFailed)?;
+                    }
+                    None => out.push(0),
+                }
             }
             match &characteristic.value {
                 Some(value) => {
@@ -275,6 +282,7 @@ pub(super) mod wire {
                         uuid: reader.uuid()?,
                         characteristic_uuid: characteristic_uuid.clone(),
                         service_uuid: service_uuid.clone(),
+                        value: reader.optional_bytes()?,
                     });
                 }
                 let value = if reader.u8()? != 0 {
@@ -420,7 +428,7 @@ pub fn server_backend() -> Option<Arc<dyn ServerBackend>> {
     }
     #[cfg(target_os = "android")]
     {
-        Some(Arc::new(native::AndroidServer::new()))
+        Some(Arc::new(native::AndroidServer))
     }
 }
 
@@ -430,7 +438,7 @@ mod native {
         collections::HashMap,
         future::ready,
         sync::{
-            Arc, Mutex, PoisonError,
+            Mutex, PoisonError,
             atomic::{AtomicBool, Ordering},
         },
         time::Duration,
@@ -460,7 +468,8 @@ mod native {
 
     struct Sink {
         states: broadcast::Sender<AdapterState>,
-        scan: broadcast::Sender<ScanResult>,
+        scan: Mutex<Option<broadcast::Sender<ScanResult>>>,
+        scan_error: Mutex<Option<BluetoothError>>,
         connections: broadcast::Sender<ConnectionEvent>,
         requests: broadcast::Sender<GattRequest>,
         subscriptions: Mutex<HashMap<(String, Uuid, Uuid), broadcast::Sender<ValueNotification>>>,
@@ -470,7 +479,8 @@ mod native {
         static SINK: std::sync::OnceLock<Sink> = std::sync::OnceLock::new();
         SINK.get_or_init(|| Sink {
             states: broadcast::channel(CHANNEL_CAPACITY).0,
-            scan: broadcast::channel(CHANNEL_CAPACITY).0,
+            scan: Mutex::new(None),
+            scan_error: Mutex::new(None),
             connections: broadcast::channel(CHANNEL_CAPACITY).0,
             requests: broadcast::channel(CHANNEL_CAPACITY).0,
             subscriptions: Mutex::new(HashMap::new()),
@@ -763,14 +773,21 @@ mod native {
                 let payload = wire::encode_scan_filter(&filter)?;
                 with_host(|env, class| {
                     let filter_arg = bytes_arg(env, &payload)?;
-                    status_call(
+                    let (sender, receiver) = broadcast::channel(CHANNEL_CAPACITY);
+                    let previous = lock(&sink().scan).replace(sender);
+                    lock(&sink().scan_error).take();
+                    let started = status_call(
                         env,
                         class,
                         jni_str!("startScan"),
                         jni_sig!("([B)I"),
                         &[JValue::Object(&filter_arg)],
-                    )?;
-                    Ok(sink().scan.subscribe())
+                    );
+                    if let Err(error) = started {
+                        *lock(&sink().scan) = previous;
+                        return Err(error);
+                    }
+                    Ok(receiver)
                 })
             }))
         }
@@ -778,9 +795,15 @@ mod native {
         fn stop_scan(&self) -> BackendFuture<'_, Result<(), BluetoothError>> {
             Box::pin(host_op(|| {
                 with_host(|env, class| {
-                    status_call(env, class, jni_str!("stopScan"), jni_sig!("()I"), &[])
+                    status_call(env, class, jni_str!("stopScan"), jni_sig!("()I"), &[])?;
+                    lock(&sink().scan).take();
+                    Ok(())
                 })
             }))
+        }
+
+        fn take_scan_error(&self) -> Option<BluetoothError> {
+            lock(&sink().scan_error).take()
         }
 
         fn system_devices(
@@ -992,7 +1015,17 @@ mod native {
                     let id_arg = string_arg(env, &id)?;
                     let service_arg = string_arg(env, &service)?;
                     let char_arg = string_arg(env, &char)?;
-                    status_call(
+                    let key = subscription_key(&id, &service, &char)?;
+                    let (receiver, created) = {
+                        let mut subscriptions = lock(&sink().subscriptions);
+                        let created = !subscriptions.contains_key(&key);
+                        let receiver = subscriptions
+                            .entry(key.clone())
+                            .or_insert_with(|| broadcast::channel(CHANNEL_CAPACITY).0)
+                            .subscribe();
+                        (receiver, created)
+                    };
+                    let enabled = status_call(
                         env,
                         class,
                         jni_str!("setCharacteristicNotification"),
@@ -1003,13 +1036,14 @@ mod native {
                             JValue::Object(&char_arg),
                             JValue::Bool(true),
                         ],
-                    )?;
-                    let key = subscription_key(&id, &service, &char)?;
-                    let sender = lock(&sink().subscriptions)
-                        .entry(key)
-                        .or_insert_with(|| broadcast::channel(CHANNEL_CAPACITY).0)
-                        .clone();
-                    Ok(sender.subscribe())
+                    );
+                    if let Err(error) = enabled {
+                        if created {
+                            lock(&sink().subscriptions).remove(&key);
+                        }
+                        return Err(error);
+                    }
+                    Ok(receiver)
                 })
             }))
         }
@@ -1124,27 +1158,12 @@ mod native {
         }
     }
 
-    pub(super) struct AndroidServer {
-        served: Arc<Mutex<Vec<Uuid>>>,
-    }
-
-    impl AndroidServer {
-        pub(super) fn new() -> Self {
-            Self {
-                served: Arc::new(Mutex::new(Vec::new())),
-            }
-        }
-    }
+    pub(super) struct AndroidServer;
 
     impl ServerBackend for AndroidServer {
         fn add_service(&self, service: Service) -> BackendFuture<'_, Result<(), BluetoothError>> {
-            let served = Arc::clone(&self.served);
             Box::pin(host_op(move || {
-                if lock(&served).contains(&service.uuid) {
-                    return Err(BluetoothError::new(ErrorKind::ServerFailed));
-                }
                 let payload = wire::encode_service(&service)?;
-                let uuid = service.uuid;
                 with_host(|env, class| {
                     let service_arg = bytes_arg(env, &payload)?;
                     status_call(
@@ -1153,15 +1172,12 @@ mod native {
                         jni_str!("addService"),
                         jni_sig!("([B)I"),
                         &[JValue::Object(&service_arg)],
-                    )?;
-                    lock(&served).push(uuid);
-                    Ok(())
+                    )
                 })
             }))
         }
 
         fn remove_service(&self, uuid: Uuid) -> BackendFuture<'_, Result<(), BluetoothError>> {
-            let served = Arc::clone(&self.served);
             Box::pin(host_op(move || {
                 with_host(|env, class| {
                     let uuid_arg = string_arg(env, uuid.as_str())?;
@@ -1171,9 +1187,7 @@ mod native {
                         jni_str!("removeService"),
                         jni_sig!("(Ljava/lang/String;)I"),
                         &[JValue::Object(&uuid_arg)],
-                    )?;
-                    lock(&served).retain(|served| *served != uuid);
-                    Ok(())
+                    )
                 })
             }))
         }
@@ -1315,9 +1329,27 @@ mod native {
                     .convert_byte_array(&payload)
                     .ok()
                     .and_then(|bytes| wire::decode_scan_result(&bytes))
+                    && let Some(sender) = lock(&sink().scan).as_ref()
                 {
-                    let _ = sink().scan.send(result);
+                    let _ = sender.send(result);
                 }
+                Ok(())
+            })
+            .resolve_with::<LogContextErrorAndDefault, _>(|| {
+                "BluetoothBridge callback failed".to_owned()
+            })
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_dev_supernsh_nsh_BluetoothBridge_onScanFailed<'caller>(
+        mut unowned_env: jni::EnvUnowned<'caller>,
+        _class: JClass<'caller>,
+        status: jint,
+    ) {
+        unowned_env
+            .with_env(|_env| -> jni::errors::Result<()> {
+                *lock(&sink().scan_error) = Some(android_status_to_error(status));
+                lock(&sink().scan).take();
                 Ok(())
             })
             .resolve_with::<LogContextErrorAndDefault, _>(|| {
@@ -1338,6 +1370,7 @@ mod native {
                     let event = if connected {
                         ConnectionEvent::Connected(DeviceId::new(id))
                     } else {
+                        lock(&sink().subscriptions).retain(|(device, _, _), _| *device != id);
                         ConnectionEvent::Disconnected(DeviceId::new(id))
                     };
                     let _ = sink().connections.send(event);
@@ -1525,6 +1558,7 @@ mod tests {
                     uuid: Uuid::parse("2902").unwrap(),
                     characteristic_uuid: Uuid::parse("2A37").unwrap(),
                     service_uuid: Uuid::parse("180D").unwrap(),
+                    value: None,
                 }],
                 value: Some(vec![6, 66]),
             }],
@@ -1546,6 +1580,20 @@ mod tests {
         );
         assert_eq!(bare.characteristics[0].value, None);
         assert_eq!(wire::decode_services(&[0, 0]), Some(Vec::new()));
+    }
+
+    #[test]
+    fn served_descriptor_values_travel_with_the_service() {
+        let mut service = heart_rate_service();
+        service.characteristics[0].descriptors[0].uuid = Uuid::parse("2901").unwrap();
+        service.characteristics[0].descriptors[0].value = Some(b"bpm".to_vec());
+        let encoded = wire::encode_service(&service).unwrap();
+        assert!(
+            encoded
+                .windows(6)
+                .any(|window| window == [1, 3, 0, b'b', b'p', b'm'])
+        );
+        assert_eq!(wire::decode_services(&encoded), Some(vec![service]));
     }
 
     #[test]
