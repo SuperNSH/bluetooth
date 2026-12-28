@@ -31,6 +31,17 @@ fn bluez_error_to_kind(name: &str) -> Option<ErrorKind> {
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn dbus_error_means_no_bluez(name: &str) -> bool {
+    matches!(
+        name,
+        "org.freedesktop.DBus.Error.ServiceUnknown"
+            | "org.freedesktop.DBus.Error.NameHasNoOwner"
+            | "org.freedesktop.systemd1.NoSuchUnit"
+            | "org.freedesktop.systemd1.UnitMasked"
+    ) || name.starts_with("org.freedesktop.DBus.Error.Spawn.")
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn bluez_powered_to_adapter_state(powered: bool) -> AdapterState {
     if powered {
         AdapterState::On
@@ -142,7 +153,7 @@ mod native {
 
     use super::{
         bluez_error_to_kind, bluez_flags_to_properties, bluez_powered_to_adapter_state, clamp_dbm,
-        manufacturer_data_to_bytes,
+        dbus_error_means_no_bluez, manufacturer_data_to_bytes,
     };
     use crate::backend::{
         AdapterState, AdvertiseOptions, AdvertisementData, BackendFuture, CentralBackend,
@@ -207,10 +218,15 @@ mod native {
                 .map_err(|_| BluetoothError::new(ErrorKind::Unsupported))?;
             match session.default_adapter().await {
                 Ok(adapter) => Ok(adapter),
-                Err(error) => match error.kind {
-                    BluezErrorKind::NotFound => Err(BluetoothError::new(ErrorKind::Unsupported)),
-                    _ => Err(BluetoothError::new(ErrorKind::Backend)),
-                },
+                Err(error) => Err(BluetoothError::new(match &error.kind {
+                    BluezErrorKind::NotFound => ErrorKind::Unsupported,
+                    BluezErrorKind::Internal(InternalErrorKind::DBus(name))
+                        if dbus_error_means_no_bluez(name) =>
+                    {
+                        ErrorKind::Unsupported
+                    }
+                    _ => ErrorKind::Backend,
+                })),
             }
         })
         .await
@@ -1401,6 +1417,27 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_bluez_service_is_told_apart_from_a_failing_one() {
+        for missing in [
+            "org.freedesktop.DBus.Error.ServiceUnknown",
+            "org.freedesktop.DBus.Error.NameHasNoOwner",
+            "org.freedesktop.DBus.Error.Spawn.ChildExited",
+            "org.freedesktop.systemd1.NoSuchUnit",
+            "org.freedesktop.systemd1.UnitMasked",
+        ] {
+            assert!(dbus_error_means_no_bluez(missing), "{missing}");
+        }
+        for failing in [
+            "org.freedesktop.DBus.Error.NoReply",
+            "org.freedesktop.DBus.Error.AccessDenied",
+            "org.bluez.Error.Failed",
+            "",
+        ] {
+            assert!(!dbus_error_means_no_bluez(failing), "{failing}");
+        }
+    }
 
     #[test]
     fn powered_maps_to_adapter_state() {
