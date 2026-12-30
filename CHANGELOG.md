@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.7.1] - 2026-12-30
+
+- Require NSH 0.12.0.
+
 ## [0.7.0] - 2026-12-28
 
 - **Breaking (Rust):** `Device::services()`, `Device::service()` and `Device::characteristic()` return owned values instead of references. `Server::is_advertising` is `async` and asks the platform. `Descriptor` has a new `value` field.
