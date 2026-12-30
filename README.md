@@ -23,7 +23,7 @@ Needs NSH 0.11.1 or later. The TSX imports are `nsh-bluetooth`, `nsh-bluetooth/r
 
 ## Try the demo
 
-The demo in `examples/demo` requests Bluetooth permission, scans for devices, connects to the first one it sees, discovers services, and shows connection and notification events. Open it on the web at https://supernsh.github.io/bluetooth/, or download a build of the latest `master`:
+The demo in `examples/demo` requests Bluetooth permission, scans for devices, connects to the first one it sees, discovers services, and shows connection and notification events. In a browser it opens the device chooser instead of scanning. Open it at https://supernsh.github.io/bluetooth/, or download a build of the latest `master`:
 
 | Platform | Download |
 |---|---|
@@ -110,7 +110,9 @@ function App() {
 mount(App);
 ```
 
-`examples/demo` is a complete app: it requests permission, scans, connects, discovers services and subscribes to a notification. `examples/tsx-app` holds the TSX example and the test suite. `nsh-bluetooth/memory` provides the in-process backend those tests use.
+On the web, call `central.requestDevice(...)` from a press handler instead of `scan`: Web Bluetooth opens the browser's device chooser and rejects scans with `ERR_BLUETOOTH_UNSUPPORTED`. Pass every service you want to use in `filters` or `optionalServices`.
+
+`examples/demo` is a complete app: it requests permission and scans on native platforms, opens the device chooser on the web, then connects, discovers services and subscribes to a notification. `examples/tsx-app` holds the TSX example and the test suite. `nsh-bluetooth/memory` provides the in-process backend those tests use.
 
 ## Platforms
 
@@ -120,16 +122,16 @@ mount(App);
 | Android | yes | yes | `dev.supernsh.nsh.BluetoothBridge` JAR, packaged by `android.libraries` | Builds and packages in CI; not exercised on hardware |
 | Windows | yes | yes | WinRT through `windows` | Builds and tests in CI with the fake backend |
 | Linux | yes | yes | BlueZ through `bluer` | Builds in CI; no radio in CI |
-| Web | yes | no | Web Bluetooth through `wasm-bindgen` | Builds in CI; the browser needs a user gesture and has no GATT server |
+| Web | chooser only (no scan) | no | Web Bluetooth through `wasm-bindgen` | Builds in CI and has a scripted wasm test; not run in a real browser |
 
 ## Limits
 
-- **No real radio in CI.** Every test uses the fake or memory backend. The platform bridges are compiled and clippy-checked, not exercised against a real adapter.
+- **No real radio in CI.** Rust tests use the fake backend and TSX tests use the memory backend; the wasm bridge runs against a scripted `navigator.bluetooth`. No test touches a real adapter or a real browser.
 - **Android bridge.** The `dev.supernsh.nsh.BluetoothBridge` JAR ships in the crate and NSH packages it into the APK. The Android path is compile- and package-checked; no runner has a Bluetooth radio, so it has not been run on a device.
 - **Android 11 and older scanning.** `nsh-cli` 0.8.1 writes bare `<uses-permission>` entries and cannot add `android:usesPermissionFlags="neverForLocation"` or a `maxSdkVersion`. An app that supports Android 11 or older must also declare and obtain location permission/services for scans; Android 12+ uses the three Bluetooth runtime permissions declared by the crate.
-- **Desktop and web permissions.** `checkPermission` follows `nsh-permissions`: Windows, Linux and web have no Bluetooth permission, so it rejects `ERR_BLUETOOTH_UNSUPPORTED`. The gate itself is skipped on those platforms.
+- **Desktop and web permissions.** On Windows, Linux and web, `checkPermission` and `requestPermission` return `granted` without a prompt; the gate only runs on Apple and Android. On the web the browser's device chooser is the prompt.
 - **Reserved codes.** `ERR_BLUETOOTH_STATE_CHANGE_FAILED`, `ERR_BLUETOOTH_CHARACTERISTICS_NOT_DISCOVERED` and `ERR_BLUETOOTH_DESCRIPTORS_NOT_DISCOVERED` exist, but no call fires them today (`docs/parity.md`).
-- **Web has no background scan and no peripheral role.** Web Bluetooth requires a user gesture to choose a device.
+- **Web is Chromium-only and chooser-only.** Web Bluetooth works in Chrome and Edge on desktop and Chrome on Android, over HTTPS or localhost, and `requestDevice` must be called from a user gesture (Chrome on Linux needs the experimental Web Bluetooth flag). `scan`, `readRssi`, `requestMtu` and the peripheral role return `ERR_BLUETOOTH_UNSUPPORTED`; only services named in `filters` or `optionalServices` can be discovered, adapter state is `on` or `unsupported`, and Firefox and WebKit browsers such as Safari do not provide Web Bluetooth. Building for the web needs the `wasm32-unknown-unknown` Rust target, a clang that compiles to WebAssembly and `wasm-bindgen-cli` 0.2.129.
 
 ## What CI does
 
@@ -139,6 +141,7 @@ CI runs on every push to `master` and on pull requests, on GitHub's runners:
 - **Rust** on Ubuntu, macOS and Windows: Clippy with `-D warnings` over all targets and the test suite for `nsh-bluetooth` and `examples/rust-app`. The macOS job also runs Clippy for iOS and the iOS simulator.
 - **Package:** `scripts/publish-crates.sh verify` and `scripts/check-nsh-add.sh`, which installs the packaged `.crate` into a fresh TSX app and checks the exports and generated native declarations.
 - **Cross-check** for Android and wasm: Clippy for each target, which compiles each bridge.
+- **Web:** the wasm bridge is tested with `wasm-bindgen-test` against a scripted `navigator.bluetooth` in Node.
 - **TypeScript:** `nsh check`, `nsh build` with no warnings, and `nsh test` in `examples/tsx-app`, plus `nsh check` in `examples/demo`.
 - **Android library:** `scripts/check-jar.sh` verifies the committed bridge JAR matches `android/src/`.
 - **Demo**, on `master` only: the demo is packaged for macOS and Windows on both x86_64 and arm64, Linux on x86_64 and arm64, the iOS simulator, Android and the web, and the `latest` release is replaced with those nine builds. The Apple builds are added when their Macs finish; until then the release keeps the previous ones and says so.

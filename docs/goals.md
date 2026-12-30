@@ -131,7 +131,7 @@ Each case maps to one canonical test name, identical across languages: a Rust in
 ## Non-goals
 
 - No device tests on developer machines. GitHub CI compiles and tests everything; no emulator or simulator is started locally (AGENTS.md).
-- The web has no background scan and no peripheral role. Web Bluetooth needs a user gesture to pick a device and offers no GATT server, so the web bridge is central-only and foreground-only.
+- The web bridge is central-only and chooser-only: it has no scanning, background scan or peripheral role. Web Bluetooth needs a user gesture to pick a device and offers no GATT server, so `scan`, `readRssi`, `requestMtu` and every peripheral call resolve `ERR_BLUETOOTH_UNSUPPORTED`.
 - The Android bridge is compiled and packaged, not exercised on hardware. `dev.supernsh.nsh.BluetoothBridge` ships as `android/nsh-bluetooth.jar` and NSH packages it through `android.libraries`; no CI runner has a Bluetooth radio (decisions.md #15).
 - No real hardware tests. Prompts, scans, connects and notifications are not exercised against a real radio or a device permission dialog. Compile checks, scripted tests and pure state-machine/mapping tests are the evidence.
 - No `neverForLocation` or `maxSdkVersion` metadata. `nsh-cli` 0.8.1 cannot write those attributes, so Android 11-and-older scanning needs app-level location permission/services (decisions.md #15).
