@@ -7,11 +7,11 @@ summary: Public exports of the nsh-bluetooth crate and TSX package.
 
 | Export | Purpose |
 |---|---|
-| `Central` | `new`, `platform_central`, `is_supported`, `state`, `state_changes`, `scan`, `system_devices`, `device`, `connection_events` |
+| `Central` | `new`, `platform_central`, `is_supported`, `state`, `state_changes`, `scan`, `request_device`, `system_devices`, `device`, `connection_events` |
 | `ScanStream` | `recv`, `stop` |
 | `Device`, `ConnectOptions` | `id`, `connect`, `cancel_connect`, `disconnect`, `is_connected`, `read_rssi`, `request_mtu`, `discover_services`, `services`, `service`, `characteristic`, `read_characteristic`, `write_characteristic`, `subscribe_characteristic`, `unsubscribe_characteristic`, `read_descriptor`, `write_descriptor` |
 | `Server` | `new`, `platform_server`, `add_service`, `remove_service`, `advertise`, `stop_advertising`, `is_advertising`, `set_characteristic_value`, `notify`, `requests` |
-| `Uuid`, `DeviceId`, `DeviceInfo`, `ScanFilter`, `ScanResult`, `AdvertisementData`, `AdvertiseOptions` | discovery types |
+| `Uuid`, `DeviceId`, `DeviceInfo`, `ScanFilter`, `ScanResult`, `AdvertisementData`, `DeviceFilter`, `RequestDeviceOptions`, `AdvertiseOptions` | discovery types |
 | `Service`, `Characteristic`, `CharacteristicProperties`, `Descriptor`, `WriteType`, `ValueNotification` | GATT types |
 | `AdapterState`, `ConnectionEvent`, `GattRequest`, `GattRequestKind` | events |
 | `CentralBackend`, `ServerBackend`, `BackendFuture`, `UnsupportedBackend`, `UnsupportedServer` | backend seam |
@@ -23,13 +23,15 @@ summary: Public exports of the nsh-bluetooth crate and TSX package.
 
 | Import | Exports |
 |---|---|
-| `nsh-bluetooth` | `Central`, `Device`, `platformCentral`, `ConnectOptions`, `ScanStream`, `Server`, `platformServer` |
+| `nsh-bluetooth` | `Central` (including `requestDevice`), `Device`, `platformCentral`, `ConnectOptions`, `ScanStream`, `Server`, `platformServer` |
 | `nsh-bluetooth` | `rustBackend`, `unsupportedBackend`, `CentralBackend`, `ServerBackend` |
-| `nsh-bluetooth` | `parseUuid`, `scanFilterMatches` and the data types `AdapterState`, `AdvertiseOptions`, `AdvertisementData`, `Characteristic`, `CharacteristicProperties`, `ConnectionEvent`, `Descriptor`, `DeviceId`, `DeviceInfo`, `GattRequest`, `GattRequestKind`, `ScanFilter`, `ScanResult`, `Service`, `Uuid`, `ValueNotification`, `WriteType` |
+| `nsh-bluetooth` | `parseUuid`, `scanFilterMatches` and the data types `AdapterState`, `AdvertiseOptions`, `AdvertisementData`, `Characteristic`, `CharacteristicProperties`, `ConnectionEvent`, `Descriptor`, `DeviceFilter`, `DeviceId`, `DeviceInfo`, `GattRequest`, `GattRequestKind`, `RequestDeviceOptions`, `ScanFilter`, `ScanResult`, `Service`, `Uuid`, `ValueNotification`, `WriteType` |
 | `nsh-bluetooth` | `BluetoothError`, `BluetoothErrorCode`, `bluetoothError`, `asBluetoothError` |
 | `nsh-bluetooth` | `createMemoryBackend`, `createMemoryServerBackend`, `MemoryCentralBackend`, `MemoryServerBackend`, `CapturedValue`, `RecordedWrite`, `FakeOp`, `ServerOp` |
 | `nsh-bluetooth/rust` | `rustBackend` |
 | `nsh-bluetooth/memory` | the memory backends and their types |
+
+On the web, `requestDevice` (`request_device`) opens the browser's device chooser and is the only way to get a device; `scan`, `readRssi`, `requestMtu` and the peripheral role return `ERR_BLUETOOTH_UNSUPPORTED`.
 
 `nsh-bluetooth/native` provides `NativeBluetooth`, including `checkPermission` and `requestPermission`.
 

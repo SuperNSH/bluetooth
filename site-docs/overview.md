@@ -5,7 +5,7 @@ summary: Bluetooth Low Energy central and peripheral roles for Native Shell Rust
 
 ## What it is
 
-`nsh-bluetooth` lets a Native Shell app act as a BLE central (scan, connect, read, write, subscribe) or as a peripheral (serve a GATT service and advertise it).
+`nsh-bluetooth` lets a Native Shell app act as a BLE central (scan, connect, read, write, subscribe) or as a peripheral (serve a GATT service and advertise it). On the web the central role uses the browser's device chooser; scanning and the peripheral role are not available there.
 
 ## Installation
 
@@ -48,6 +48,8 @@ pub async fn list_devices() -> Result<(), BluetoothError> {
     Ok(())
 }
 ```
+
+On the web, choose a device with `requestDevice` (`request_device`) instead of scanning; see [Scan and Connect](/bluetooth/latest/docs/guides/scan-and-connect/).
 
 ## Permissions
 
@@ -115,11 +117,11 @@ On Android 11 or older, location services must also be on.
 | Android | yes | yes | packaged Java bridge |
 | Windows | yes | yes | WinRT |
 | Linux | yes | yes | BlueZ |
-| Web | not usable | no | Web Bluetooth, incomplete |
+| Web | chooser only (no scan) | no | Web Bluetooth |
 
 ## Limits
 
-- **Web does not work yet.** Scanning returns `ERR_BLUETOOTH_UNSUPPORTED`, and no public call opens the browser's device chooser, so there is no way to get a device to connect to.
+- **Web is chooser-only and Chromium-only.** Call `requestDevice` from a user gesture to pick a device in Chrome or Edge on desktop, or Chrome on Android, over HTTPS or localhost. Chrome on Linux needs the experimental Web Bluetooth flag, and Firefox and WebKit browsers such as Safari have no Web Bluetooth. `scan`, `readRssi`, `requestMtu` and the peripheral role return `ERR_BLUETOOTH_UNSUPPORTED`; only services named in `filters` or `optionalServices` can be discovered, and adapter state is `on` or `unsupported`. Building for the web needs the `wasm32-unknown-unknown` Rust target, a clang that compiles to WebAssembly and `wasm-bindgen-cli` 0.2.129. The wasm bridge has a scripted test in Node, not a browser test.
 - `requestMtu` only asks for your value on Android. Apple, Windows and Linux ignore it and report the current size.
 - `readRssi` on Windows returns the last advertised value. On Linux it is the value BlueZ holds.
 - On Apple, `systemDevices` with an empty list returns nothing.

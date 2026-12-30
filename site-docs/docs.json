@@ -14,12 +14,13 @@
     "iOS",
     "Android",
     "Windows",
-    "Linux"
+    "Linux",
+    "Web"
   ],
   "features": [
     {
       "title": "Central role",
-      "body": "Scan, connect, discover services, read, write and subscribe."
+      "body": "Scan, connect, discover services, read, write and subscribe. On the web, choose a device with the browser's device chooser."
     },
     {
       "title": "Peripheral role",

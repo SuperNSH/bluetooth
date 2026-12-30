@@ -5,7 +5,7 @@ summary: A screen that scans for a few seconds and lists nearby devices.
 
 ## Complete screen
 
-Press the button to scan. The scan stops after five seconds.
+Press the button to scan. The scan stops after five seconds. Scanning is available on native platforms only; on the web use the device chooser shown in [Scan and Connect](/bluetooth/latest/docs/guides/scan-and-connect/).
 
 ```tsx
 import { mount, signal, Text, View } from "nsh";

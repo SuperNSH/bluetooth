@@ -37,6 +37,37 @@ pub async fn find_heart_rate(central: &Central) -> Result<Option<DeviceId>, Blue
 
 The scan keeps waiting until a device appears. If you need a time limit in TSX, call `stop` from elsewhere. In Rust, `recv` and `stop` both need the stream, so race `recv()` against a timer, then call `stop()`.
 
+## Web
+
+Web Bluetooth has no scan stream: `scan` rejects with `ERR_BLUETOOTH_UNSUPPORTED`. Call `requestDevice` from a user gesture, such as a press handler, to open the browser's device chooser. Only services named in `filters` or `optionalServices` can be discovered afterwards.
+
+```tsx
+import { Central, parseUuid } from "nsh-bluetooth";
+
+export async function chooseHeartRate(central: Central): Promise<string> {
+  const device = await central.requestDevice({
+    filters: [{ serviceUuids: [parseUuid("180d")] }],
+    optionalServices: [parseUuid("180f")],
+  });
+  return device.id;
+}
+```
+```rust
+use nsh_bluetooth::{BluetoothError, Central, DeviceFilter, DeviceInfo, RequestDeviceOptions, Uuid};
+
+pub async fn choose_heart_rate(central: &Central) -> Result<DeviceInfo, BluetoothError> {
+    central
+        .request_device(RequestDeviceOptions {
+            filters: vec![DeviceFilter {
+                service_uuids: vec![Uuid::parse("180d")?],
+                ..Default::default()
+            }],
+            optional_services: vec![Uuid::parse("180f")?],
+        })
+        .await
+}
+```
+
 ## Connect and subscribe
 
 Call `discoverServices` before any GATT operation. Services are cached per device. `2a37` is the heart rate measurement characteristic.

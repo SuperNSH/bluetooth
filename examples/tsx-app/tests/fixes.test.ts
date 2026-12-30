@@ -9,7 +9,7 @@ import {
   type CentralBackend,
   type Service,
 } from "nsh-bluetooth";
-import { deviceId, expectReject } from "./helpers";
+import { collect, deviceId, expectReject } from "./helpers";
 
 function service(serviceId: string, characteristicId: string): Service {
   const serviceUuid = parseUuid(serviceId);
@@ -152,6 +152,27 @@ test("request_device_returns_a_matching_device", async () => {
   await expect(central.requestDevice(options)).resolves.toEqual({ id, name: "watch" });
   expect(backend.deviceRequests()).toEqual([options]);
   await expectReject(central.requestDevice({ filters: [{ name: "phone" }] }), "ERR_BLUETOOTH_CANCELLED");
+});
+
+test("a_chosen_device_connects_discovers_and_notifies", async () => {
+  const backend = createMemoryBackend();
+  const id = deviceId("watch");
+  backend.addScannedDevice({ id, name: "watch", advertisement: { serviceUuids: [parseUuid("180d")] } });
+  backend.setServices(id, [service("180d", "2a37")]);
+  const central = new Central(backend);
+  const options = { optionalServices: [parseUuid("180d"), parseUuid("180f"), parseUuid("180a")] };
+  const chosen = await central.requestDevice(options);
+  expect(backend.deviceRequests()).toEqual([options]);
+  const device = central.device(chosen.id);
+  await device.connect();
+  const services = await device.discoverServices();
+  const characteristic = device.characteristic(services[0]!.characteristics[0]!.uuid);
+  const subscription = collect(await device.subscribe(characteristic.uuid));
+  backend.injectNotification(id, characteristic, new Uint8Array([6, 66]));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(subscription.items.map((item) => [...item.value])).toEqual([[6, 66]]);
+  await device.unsubscribe(characteristic.uuid);
+  await subscription.finished;
 });
 
 test("a_characteristic_can_be_named_by_its_service", async () => {
