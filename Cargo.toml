@@ -49,7 +49,7 @@ name = "nsh_bluetooth"
 path = "src/lib.rs"
 
 [dependencies]
-nsh-core = "0.11.1"
+nsh-core = "0.12.0"
 nsh-permissions = "0.5"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", default-features = false, features = [
@@ -82,7 +82,7 @@ objc2-core-bluetooth = { version = "0.3.2", default-features = false, features =
 jni = "0.22.4"
 libc = "0.2.191"
 ndk-context = "0.1.1"
-nsh-platform-android = { version = "0.11.1", default-features = false }
+nsh-platform-android = { version = "0.12.0", default-features = false }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62.2", features = [
