@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.7.2] - 2026-12-31
+
+- Require NSH 0.12.0.
+- Use `nsh-permissions` 0.7.1.
+
 ## [0.7.1] - 2026-12-30
 
 - Require NSH 0.12.0.
